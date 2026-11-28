@@ -186,8 +186,7 @@ SECTIONS
        so the Pico serves the menu ROM sooner after power-on. Code here must
        not run before that copy. */
     .ram_deferred : {
-        . = ALIGN(4);
-        __ram_deferred_start__ = .;
+        __ram_deferred_start__ = .;	/* = LOADADDR's start: no ALIGN before it */
         *(.ram_deferred*)
         . = ALIGN(4);
         __ram_deferred_end__ = .;

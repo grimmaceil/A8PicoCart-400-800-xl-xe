@@ -807,7 +807,7 @@ void __ram_deferred_func(ENGINE(emulate_microcalc))() {
         }
         else if (!(pins & CCTL_GPIO_MASK))
         {   // CCTL low
-			bank = (bank + 1) % 5;
+			if (++bank == 5) bank = 0;	// not % 5: on the M0+ that calls a divide routine in flash
 			if (bank == 4)	// disable
 				{ RD5_LOW; rd5_high = false; }
 			else

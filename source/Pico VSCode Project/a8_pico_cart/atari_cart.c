@@ -747,7 +747,7 @@ void emulate_cartridge(int cartType) {
  Leaves ras_mode false (the original XL/XE timing) if pin S isn't toggling.
 */
 #define MEASURE_CYCLES	64
-#define MEASURE_TIMEOUT	2000000		// polls, ~25ms at 250MHz
+#define MEASURE_TIMEOUT	2000000		// polls, ~56ms at 250MHz
 
 static bool __not_in_flash_func(wait_pin_s)(bool level, uint32_t *t)
 {
@@ -807,6 +807,7 @@ void __not_in_flash_func(atari_cart_main)()
 	set_sys_clock_khz(250000, true);
 
 	// RAM that crt0 left alone to get here sooner (see "Power-on" above)
+	_Static_assert(sizeof(A8PicoCart_rom) == sizeof(boot_rom), "rom.h must be an 8K ROM");
 	memcpy(boot_rom, A8PicoCart_rom, sizeof(boot_rom));
 	memcpy(__ram_deferred_start__, __ram_deferred_source__, __ram_deferred_end__ - __ram_deferred_start__);
 	memset(cart_ram, 0, sizeof(cart_ram));
