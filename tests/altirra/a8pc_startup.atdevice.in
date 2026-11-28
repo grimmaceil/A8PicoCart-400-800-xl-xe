@@ -1,0 +1,118 @@
+// Altirra custom device: the A8PicoCart's menu mode at power-on, for start-up
+// timing experiments (startup.py fills in the @...@ values and copies the
+// menu ROM next to it as a8pc.rom).
+//
+// From power-on the cartridge waits @LATE@ machine cycles (0 = there at
+// once). Until then it doesn't serve: with @EARLY@ = 0, RD5 is low, so the
+// 800's own RAM answers at $A000-$BFFF; with @EARLY@ = 1, RD5 is high, so that
+// RAM is off and $A000-$BFFF read @FLOAT@ (the data bus nobody drives). From
+// then on it serves the menu ROM. One delay per Altirra session: the
+// device's state doesn't reliably survive a .restart.
+//
+// $D5xx answers the menu's commands as the firmware does (a directory of one
+// ATR): cart_d5xx starts zeroed with $D500 = $11, writes are stored, a write
+// to $D5DF runs the command. (The OS doesn't touch $D5xx before the
+// cartridge is served.)
+//
+// (Altirra 4.40 overruns a segment whose init pattern is exactly 2 or 4
+// bytes: ReinitSegmentData fills len/2 32-bit words. Keep patterns clear of
+// those sizes. The layers are switched from a thread a cycle after power-on.)
+
+option "name": "A8PicoCart start-up model";
+
+Segment rom: { size: 8192, source: "a8pc.rom" };
+Segment blank: { size: 8192 };
+Segment d5: { size: 256, persistence: "nonvolatile" };
+
+int delay;
+int ra;
+int wv;
+Thread waiter;
+
+MemoryLayer cart: {
+	name: "A8PicoCart ROM",
+	address: $A000,
+	size: $2000,
+	segment: { source: rom, offset: 0, mode: "ro" }
+};
+
+MemoryLayer cartblank: {		// RD5 high, nothing driving the data bus
+	name: "A8PicoCart not serving",
+	address: $A000,
+	size: $2000,
+	segment: { source: blank, offset: 0, mode: "ro" }
+};
+
+function void menu_command() {
+	int c;
+	c = d5.read_byte($DF);
+	if (c == $01 || c == $05) {
+		d5.write_byte(1, 0);
+		d5.write_byte(2, 1);
+	} else if (c == $02) {			// a file, "DISK.ATR"
+		d5.write_byte(1, 0);
+		d5.write_byte(2, $44);
+		d5.write_byte(3, $49);
+		d5.write_byte(4, $53);
+		d5.write_byte(5, $4B);
+		d5.write_byte(6, $2E);
+		d5.write_byte(7, $41);
+		d5.write_byte(8, $54);
+		d5.write_byte(9, $52);
+		d5.write_byte(10, 0);
+	} else if (c == $00) {
+		d5.write_byte(1, 3);
+	} else
+		d5.write_byte(1, 0);
+	d5.write_byte(0, $11);
+}
+
+MemoryLayer cctl: {
+	name: "A8PicoCart CCTL",
+	address: $D500,
+	size: $100,
+	control: [
+		{ address: $D500, size: $100, mode: "r", script: function {
+			return d5.read_byte($address - $D500);
+		} },
+		{ address: $D500, size: $100, mode: "w", script: function {
+			ra = $address - $D500;
+			wv = $value;
+			d5.write_byte(ra, wv);
+			if (ra == $DF)
+				menu_command();
+		} }
+	],
+	cart_mode: "cctl"
+};
+
+function void serve() {
+	cartblank.set_modes(0, 0);
+	cart.set_modes(1, 1);
+	cctl.set_modes(1, 1);
+}
+
+function void sequence() {
+	Thread.sleep(1);
+	if (delay == 0) {
+		serve();
+		return;
+	}
+	cart.set_modes(0, 0);
+	if (@EARLY@)
+		cartblank.set_modes(1, 1);
+	else
+		cartblank.set_modes(0, 0);
+	cctl.set_modes(0, 0);
+	Thread.sleep(delay - 1);
+	serve();
+	Debug.log_int("a8pc serving after cycles: ", delay);
+}
+
+event "cold_reset": function {
+	d5.clear(0);
+	d5.write_byte(0, $11);
+	blank.clear(@FLOAT@);
+	delay = @LATE@;
+	waiter.run(sequence);
+};
