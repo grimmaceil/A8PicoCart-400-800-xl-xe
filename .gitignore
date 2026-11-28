@@ -4,3 +4,6 @@
 # bus simulation: npm install, downloaded bootrom
 /tests/sim/node_modules/
 /tests/sim/bootrom.ts
+
+# agent worktrees
+/.claude/
