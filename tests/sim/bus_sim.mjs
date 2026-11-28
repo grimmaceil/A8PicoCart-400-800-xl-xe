@@ -63,7 +63,7 @@ mcu.core.PC = 0x10000000;
 const symbols = {};
 if (mapPath) {
 	const map = readFileSync(mapPath, 'utf8');
-	for (const name of ['ras_mode', 'ras_sample_delay', 'measured_s_low', 'measured_s_period', 'cart_ram']) {
+	for (const name of ['ras_mode', 'ras_sample_delay', 'measured_s_low', 'measured_s_period', 'cart_ram', 'boot_rom']) {
 		const m = map.match(new RegExp(`^\\s+0x([0-9a-f]+)\\s+${name}\\s*$`, 'm'));
 		if (m) symbols[name] = parseInt(m[1], 16);
 	}
@@ -85,7 +85,13 @@ const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) >>> 8) & 0xffff;
 const idle = (i) => ({ addr: 0x0600 + (i & 0xff), region: 'ram', rw: 1 });
 const script = [];
 const add = (c) => script.push(c);
-const cartRead = (off) => add({ addr: 0xa000 | off, region: 's5', rw: 1, expect: rom[off], what: `read $${(0xa000 | off).toString(16)}` });
+// the firmware writes its bus measurement into the menu's blank credits space
+// ($A802-$A817, before "Electrotrains 2023"), so those bytes differ from rom.h
+const BANNER_GAP = [0x0802, 0x0818];
+const cartRead = (off) => {
+	if (off >= BANNER_GAP[0] && off < BANNER_GAP[1]) off = BANNER_GAP[1];
+	add({ addr: 0xa000 | off, region: 's5', rw: 1, expect: rom[off], what: `read $${(0xa000 | off).toString(16)}` });
+};
 
 /*
  * engine=NAME[:arg] — white-box test of one cartridge emulation loop: once the
@@ -285,6 +291,10 @@ console.log(`  cart ready (RD5 high) at ${readyAt === null ? 'never' : (readyAt 
 console.log(`  cart/CCTL reads correct: ${results.readsOk / 2}/${reads}  (wrong ${results.readsBad})`);
 console.log(`  bus driven during other cycles: ${results.contention}`);
 if (!engine) console.log(`  $D5DF command -> $D500 = $11 handshake: ${results.pollAnswered ? `answered after ${results.pollCycles} polls` : 'NO ANSWER'}${results.pollBad ? `, ${results.pollBad} bad polls` : ''}`);
+if (symbols.boot_rom !== undefined && !engine) {
+	const b = symbols.boot_rom - 0x20000000, toAscii = (c) => String.fromCharCode(c < 0x40 ? c + 0x20 : c < 0x60 ? c - 0x40 : c);
+	console.log(`  menu credits line: "${[...mcu.sram.subarray(b + BANNER_GAP[0], b + BANNER_GAP[1] + 18)].map(toAscii).join('')}"`);
+}
 for (const f of failures) console.log('    ' + f);
 console.log(`  => ${ok ? 'PASS' : 'FAIL'}`);
 const wantPass = expectation !== 'expect-fail';

@@ -29,6 +29,7 @@
  *   XL/XE timing and code are unchanged.
  */
 
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -743,26 +744,24 @@ void emulate_cartridge(int cartType) {
 
 /*
  Measure pin S (PHI2 on XL/XE, RASTIME on a stock 400/800): average low time
- and period over 64 bus cycles, in core clock cycles, timed with SysTick.
- Leaves ras_mode false (the original XL/XE timing) if pin S isn't toggling.
+ and period over 256 bus cycles (~0.15ms), in core clock cycles, timed with
+ SysTick, plus the shortest and longest of each (a short minimum low would mean
+ glitches on pin S). Leaves ras_mode false (the original XL/XE timing) if pin S
+ isn't toggling.
 */
-#define MEASURE_CYCLES	64
+#define MEASURE_CYCLES	256
 #define MEASURE_TIMEOUT	2000000		// polls, ~56ms at 250MHz
+uint32_t measured_s_low_min, measured_s_low_max, measured_s_period_min, measured_s_period_max;
 
-static bool __not_in_flash_func(wait_pin_s)(bool level, uint32_t *t)
-{
-	for (uint32_t i = 0; i < MEASURE_TIMEOUT; i++) {
-		if (((gpio_get_all() & PHI2_GPIO_MASK) != 0) == level) {
-			*t = systick_hw->cvr;
-			return true;
-		}
-	}
-	return false;
-}
+// Wait for pin S to reach a level; *t = SysTick then. Inlined, so a fall can
+// be followed straight away by polling for the rise: RASTIME is low for only
+// ~25 cycles, and work done in between would make it look longer.
+#define WAIT_PIN_S(level, t) ({ 	uint32_t _n = MEASURE_TIMEOUT; 	while (_n && (((gpio_get_all() & PHI2_GPIO_MASK) != 0) != (level))) _n--; 	(t) = systick_hw->cvr; 	_n != 0; })
 
 void __not_in_flash_func(measure_bus_timing)()
 {
-	uint32_t t_rise, t_fall, t_prev_fall, low = 0, period = 0;
+	uint32_t t_rise, t_fall, t_prev_fall, low = 0, period = 0, p = 0;
+	uint32_t low_min = ~0u, low_max = 0, period_min = ~0u, period_max = 0;
 	uint32_t irq = save_and_disable_interrupts();
 	// SysTick: 24-bit down counter on the core clock, no interrupt
 	systick_hw->csr = 0;
@@ -770,24 +769,77 @@ void __not_in_flash_func(measure_bus_timing)()
 	systick_hw->cvr = 0;
 	systick_hw->csr = 0x5;	// ENABLE | CLKSOURCE=processor
 
-	bool ok = wait_pin_s(true, &t_rise) && wait_pin_s(false, &t_prev_fall);
-	for (int i = 0; ok && i < MEASURE_CYCLES; i++) {
-		ok = wait_pin_s(true, &t_rise) && wait_pin_s(false, &t_fall);
-		if (ok) {
-			low += (t_prev_fall - t_rise) & SYSTICK_MASK;
-			period += (t_prev_fall - t_fall) & SYSTICK_MASK;
-			t_prev_fall = t_fall;
+	bool ok = WAIT_PIN_S(true, t_rise) && WAIT_PIN_S(false, t_prev_fall);
+	for (int i = 0; ok && i <= MEASURE_CYCLES; i++) {
+		// pin S low: only poll for the rise
+		ok = WAIT_PIN_S(true, t_rise);
+		if (!ok) break;
+		// pin S high (most of the cycle): book the low just ended and the
+		// previous period
+		uint32_t l = (t_prev_fall - t_rise) & SYSTICK_MASK;
+		low += l;
+		if (l < low_min) low_min = l;
+		if (l > low_max) low_max = l;
+		if (i > 0) {
+			period += p;
+			if (p < period_min) period_min = p;
+			if (p > period_max) period_max = p;
 		}
+		if (i == MEASURE_CYCLES) break;
+		ok = WAIT_PIN_S(false, t_fall);
+		p = (t_prev_fall - t_fall) & SYSTICK_MASK;
+		t_prev_fall = t_fall;
 	}
 	restore_interrupts(irq);
 
 	if (ok) {
-		measured_s_low = low / MEASURE_CYCLES;
+		// MEASURE_CYCLES + 1 lows, MEASURE_CYCLES periods
+		measured_s_low = low / (MEASURE_CYCLES + 1);
 		measured_s_period = period / MEASURE_CYCLES;
+		measured_s_low_min = low_min;
+		measured_s_low_max = low_max;
+		measured_s_period_min = period_min;
+		measured_s_period_max = period_max;
 	}
 	bus_timing_t t = bus_timing_classify(measured_s_low, measured_s_period);
 	ras_mode = t.ras_mode;
 	ras_sample_delay = t.sample_delay;
+}
+
+/*
+ Test builds: show the bus mode and the pin S measurement on the menu's credits
+ line, in the blank space before "Electrotrains 2023", e.g.
+     R24/22-26 139/138-141
+ R = 400/800 (RASTIME) timing, X = XL/XE (PHI2) timing; then pin S low time
+ average/min-max and period average/min-max, in 4ns core clock cycles.
+*/
+#ifndef SHOW_BUS_TIMING_IN_MENU
+#define SHOW_BUS_TIMING_IN_MENU 1
+#endif
+
+static uint8_t atascii_to_internal(char c)
+{
+	return (c >= 0x20 && c < 0x60) ? c - 0x20 : (c < 0x20 ? c + 0x40 : c);
+}
+
+static void show_bus_timing_in_menu(void)
+{
+	static const char credit[] = "Electrotrains 2023";
+	const size_t gap = 22, len = sizeof(credit) - 1;
+	char text[22];
+	int n = snprintf(text, sizeof text, "%c%lu/%lu-%lu %lu/%lu-%lu", ras_mode ? 'R' : 'X',
+		(unsigned long)measured_s_low, (unsigned long)measured_s_low_min, (unsigned long)measured_s_low_max,
+		(unsigned long)measured_s_period, (unsigned long)measured_s_period_min, (unsigned long)measured_s_period_max);
+	if (n > (int)sizeof(text) - 1) n = sizeof(text) - 1;
+	for (size_t i = gap; i + len <= sizeof(boot_rom); i++) {
+		size_t j = 0;
+		while (j < len && boot_rom[i + j] == atascii_to_internal(credit[j])) j++;
+		if (j == len) {
+			for (int k = 0; k < n; k++)
+				boot_rom[i - gap + k] = atascii_to_internal(text[k]);
+			return;
+		}
+	}
 }
 
 void __not_in_flash_func(atari_cart_main)()
@@ -814,6 +866,8 @@ void __not_in_flash_func(atari_cart_main)()
 
 	// XL/XE PHI2 or 400/800 RASTIME on cartridge pin S?
 	measure_bus_timing();
+	if (SHOW_BUS_TIMING_IN_MENU)
+		show_bus_timing_in_menu();
 
 	int cartType = 0, atrMode = 0;
 	char curPath[256] = "";
