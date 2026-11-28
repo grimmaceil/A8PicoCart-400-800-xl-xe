@@ -132,8 +132,13 @@ void cdc_task(void)
           (unsigned long)rosc_khz, (unsigned long)(div ? div : 32), (unsigned long)boot_xip_acc,
           (unsigned long)misses, (unsigned long)(rosc_khz ? misses * 128 / rosc_khz : 0),
           (unsigned long)(rosc_khz && div ? misses * 128 * (16 / div) / rosc_khz : 0));
-        tud_cdc_write(line, n);
-        tud_cdc_write_flush();
+        // the CDC transmit buffer is smaller than the line: send it in pieces
+        for (int sent = 0, tries = 0; sent < n && tries < 1000; tries++)
+        {
+          sent += tud_cdc_write(line + sent, n - sent);
+          tud_cdc_write_flush();
+          tud_task();
+        }
         return;
       }
 
