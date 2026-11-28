@@ -79,7 +79,7 @@ def kill_ours():
 
 def run(rom, osrom, ostype, atr, mem='48K', pal=False, done=None, frames=3000, timeout=240,
         busy=2000, wbusy=20000, keep=None, trace=True, extra_cmds=(), shot=None, menu=False,
-        hardware='800'):
+        hardware='800', basic=False, done_cond=None):
     d = keep or tempfile.mkdtemp(prefix='a8pc400-')
     os.makedirs(d, exist_ok=True)
     hooked, trapdone = TRAP_HOOKED, TRAP_DONE
@@ -133,6 +133,8 @@ def run(rom, osrom, ostype, atr, mem='48K', pal=False, done=None, frames=3000, t
         f.write('bx -n "pc=$EA0D and db($23A)=$31" ".echo A8PC_REAL_SIO_D1"\n')
         if done is not None:
             f.write('bp $%04X "%s"\n' % (done, finish % flag_done))
+        if done_cond is not None:	# a debugger condition instead of a PC
+            f.write('bx "%s" "%s"\n' % (done_cond, finish % flag_done))
         f.write('bx "pc=$%04X and @frame>=%d" "%s"\n' % (nmi, frames, finish % flag_frames))
         for c in extra_cmds:
             f.write(c + '\n')
@@ -141,7 +143,8 @@ def run(rom, osrom, ostype, atr, mem='48K', pal=False, done=None, frames=3000, t
     # that starts with a quote is a file to open), so the line is built here
     q = lambda s: '"%s"' % s
     line = ' '.join([q(ALTIRRA), '/portablealt:' + q(ini), '/hardware:' + hardware, '/kernelref:a8pctestos',
-                     '/memsize:' + mem, '/nobasic', '/nosiopatch', '/noburstio', '/nofastboot',
+                     # (XL/XE: /nobasic holds OPTION at power-on; /basic doesn't)
+                     '/memsize:' + mem, '/basic' if basic else '/nobasic', '/nosiopatch', '/noburstio', '/nofastboot',
                      '/pal' if pal else '/ntsc', '/cleardevices',
                      '/adddevice:' + q('custom,path=' + os.path.join(d, 'a8pc.atdevice')),
                      '/debug', '/debugcmd:' + q('.batch ' + cmds)])

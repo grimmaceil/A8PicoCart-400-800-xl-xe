@@ -142,6 +142,8 @@ IniVec		equ $02E2
 VCOUNT		equ $D40B
 WSYNC		equ $D40A
 GINTLK		equ $03FA
+BASICF		equ $03F8	; XL/XE OS: 0 = BASIC on after RESET, 1 = off
+CONSOL		equ $D01F	; bit 2 = 0 while OPTION is held
 TRIG3		equ $D013
 SDLSTL		equ $230
 CIOV		equ $E456
@@ -1615,6 +1617,11 @@ LoaderCodeSize	= EndLoaderCode-LoaderCode
  have, and tells the OS there's no cartridge (TRAMSZ = 0). The OS then boots
  D1: through the trap and runs DOSVEC. RESET resets VIMIRQ: AtrIrq keeps
  AtrReset in DOSINI (in front of the program's own) to hook it again.
+ On an XL/XE the stub turns BASIC off first, so that RAM is there too: most
+ boot disks are games, and with BASIC on they end in READY, ERROR 12 or
+ "remove cartridge". Holding OPTION while choosing the ATR keeps BASIC on
+ instead (the OS's own rule reversed), for BASIC disks: the OS then boots D1:
+ and starts BASIC (TRAMSZ = 1), as it would without this cartridge.
  See docs/atr-400-800.md.
 */
 
@@ -1622,11 +1629,12 @@ LoaderCodeSize	= EndLoaderCode-LoaderCode
 	jsr AtrInstall
 	lda WARMST
 	bne warm
-	ldy #.len[AtrRamStub]-1	; cold start: page 6 is free
+	ldy #0			; cold start: page 6 is free
 @	lda AtrStubStart,y
 	sta AtrStubAddress,y
-	dey
-	bpl @-
+	iny
+	cpy #.len[AtrRamStub]
+	bne @-
 	jmp AtrRamStub
 warm	lda #0			; RESET with the cartridge visible (no RAM under
 	sta TRAMSZ		; it): no cartridge, so the OS runs DOSINI, DOSVEC
@@ -1641,9 +1649,25 @@ AtrStubStart
 .proc	AtrRamStub		; cold start, from RAM: hide the cartridge
 	php			; XL/XE: with I set the OS skips its deferred VBI,
 	sei			; whose TRIG3 = GINTLK check would halt the machine
-	lda #0			; until GINTLK is set again below
+				; until GINTLK is set again below
+	lda COLDSV+2		; an XL/XE OS? (its cold start is below $D800, where
+	cmp #$D8		; a 400/800's OS ROM starts)
+	bcs hide
+	lda CONSOL		; BASIC off unless OPTION is held: the OS's rule
+optkey	and #4			; reversed. BASICF keeps it so through RESET (the
+	lsr			; XL OS's warm start sets PORTB from it)
+	lsr
+	sta BASICF		; 1 = off (OPTION up), 0 = on (OPTION held)
+	asl
+	sta $04
+	lda PORTB
+	and #$FD
+	ora $04
+	sta PORTB		; bit 1 = 1: BASIC off
+hide	lda #0
 	sta AW_SHOW		; RD5 low
-	ldx #$A0		; RAM at $A000-$BFFF now (an 800 with 48K)?
+	ldx #$A0		; RAM at $A000-$BFFF now (an 800 with 48K, an XL/XE
+				; with BASIC off)?
 	jsr ramtest
 	bne noram
 	ldx #$BF
@@ -1667,19 +1691,25 @@ AtrStubStart
 	sta RAMTOP
 	lda #0
 	sta MEMTOP
-	beq done
-noram	lda $BFFC		; a ROM there instead (XL/XE BASIC, the 800's right
-	beq done		; slot)? $00, the OS's own cartridge test: keep hidden
-	lda #1			; nothing there (open bus): stay visible, no RAM to
-	sta AW_SHOW		; conflict with
+	tax			; TRAMSZ = 0: no cartridge, the OS boots D1:, then
+	beq done		; runs DOSVEC
+noram	ldx #1
+	lda $BFFC		; a ROM there instead (XL/XE BASIC, OPTION held)?
+	beq done		; $00, the OS's own cartridge test: keep this one
+				; hidden; TRAMSZ = 1: the OS boots D1:, then starts
+				; BASIC, as without this cartridge
+	stx AW_SHOW		; nothing there (open bus): stay visible, no RAM to
+	dex			; conflict with; TRAMSZ = 0
 done	sta WSYNC		; XL/XE: TRIG3 follows RD5, and the OS's VBI halts if
 	sta WSYNC		; it no longer matches GINTLK (a 400/800 doesn't use
 	lda TRIG3		; $03FA)
 	sta GINTLK
-	lda #0
-	sta TRAMSZ		; no cartridge: the OS boots D1:, then runs DOSVEC
+	stx TRAMSZ
 	plp
-	rts
+	txa
+	beq basx
+	jmp ($BFFE)		; BASIC's init: the OS called this cartridge's instead
+basx	rts
 
 ramtest	stx $05			; Z = 1 if page X holds $55 and $AA
 	ldy #0
@@ -1694,6 +1724,9 @@ ramtest	stx $05			; Z = 1 if page X holds $55 and $AA
 x	rts
 	.endp
 
+	.if .len[AtrRamStub] > 256
+	.error "AtrRamStub is over a page"
+	.endif
 	opt f-
 	org AtrStubStart + .len[AtrRamStub]
 	opt f+

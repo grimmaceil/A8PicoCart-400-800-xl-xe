@@ -24,6 +24,7 @@ import argparse
 import glob
 import os
 import re
+import shutil
 import sys
 import tempfile
 import zlib
@@ -156,7 +157,7 @@ def main():
         if osname == 'OS-B NTSC' or osname == 'OS-A NTSC':
             for mem in ('16K', '32K', '40K'):
                 cases.append(('%s sd %s' % (osname, mem), osname, 'sd', mem, pal))
-    if 'XL OS' in oses:	# an 800XL, 64K, BASIC off: RAM at $A000 once the cart hides
+    if 'XL OS' in oses:	# an 800XL, 64K, OPTION not held: the cart turns BASIC off, RAM at $A000
         for fmt in ('sd', 'ed', 'dd'):
             cases.append(('800XL XL OS %s' % fmt, 'XL OS', fmt, '48K', False))
     games = sorted(glob.glob(os.path.join(a.games, '*.atr'))) if a.games else []
@@ -186,14 +187,11 @@ def main():
     if 'XL OS' in oses and not (a.only and a.only not in name):
         path, ostype = oses['XL OS']
         d = os.path.join(out, name.replace(' ', '_'))
-        # the menu reboots with a software cold start, which turns BASIC on
-        # (Altirra's /nobasic acts at power-on) unless OPTION is held: as a
-        # user holds it, turn BASIC off (PORTB bit 1, BASICF) as the ATR
-        # start-up stub runs, or the test's RESET pass would end in BASIC
-        stub = rom_labels(a.rom)['ATRRAMSTUB']
+        # BASIC on at power-on (OPTION not held): the ATR start-up stub must
+        # turn it off (PORTB bit 1, BASICF), or the test disk finds no RAM at
+        # $A000 and its RESET pass ends in BASIC
         r = run_altirra.run(a.rom, path, 'xl', disks['sd'], mem='64K', done=done, frames=6000, timeout=300,
-                            keep=d, menu=True, hardware='800xl',
-                            extra_cmds=menu_cmds(a.rom) + ['bp -n $%04X "e 3f8 1; e d301 ff"' % stub])
+                            keep=d, menu=True, hardware='800xl', basic=True, extra_cmds=menu_cmds(a.rom))
         p = check_testdisk(r, 'sd', '48K')
         cmds = menu_commands(r['log'])
         if 0x00 not in cmds or 0x24 not in cmds[cmds.index(0x00):] or 0x10 in cmds:
@@ -201,6 +199,42 @@ def main():
                      % ' '.join('$%02X' % c for c in cmds))
         print('%-28s %s  (menu commands %s; %d D1: commands)' % (name, 'PASS' if not p else 'FAIL',
               ' '.join('$%02X' % c for c in cmds), len(r['commands'])))
+        for x in p:
+            print('    ' + x)
+        fails += bool(p)
+
+    # an XL/XE with OPTION held as the ATR starts: BASIC stays on, and the OS
+    # starts it after the boot (the test disk's DOSVEC never runs)
+    name = '800XL XL OS OPTION held'
+    if 'XL OS' in oses and not (a.only and a.only not in name):
+        path, ostype = oses['XL OS']
+        d = os.path.join(out, name.replace(' ', '_'))
+        # OPTION held: a copy of the ROM whose start-up stub reads 0 for CONSOL
+        # (a debugger breakpoint there runs its commands too late)
+        os.makedirs(d, exist_ok=True)
+        lab = rom_labels(a.rom)
+        rom = bytearray(open(a.rom, 'rb').read())
+        at = lab['ATRSTUBSTART'] - 0xA000 + lab['ATRRAMSTUB.OPTKEY'] - 3 - lab['ATRRAMSTUB']
+        assert rom[at:at + 3] == b'\xAD\x1F\xD0', 'lda CONSOL not before ATRRAMSTUB.OPTKEY'
+        rom[at:at + 3] = b'\xA9\x00\xEA'	# lda #0, nop
+        optrom = os.path.join(d, 'option-held.rom')
+        open(optrom, 'wb').write(rom)
+        shutil.copy(os.path.splitext(a.rom)[0] + '.lab', os.path.splitext(optrom)[0] + '.lab')
+        r = run_altirra.run(optrom, path, 'xl', disks['sd'], mem='64K', frames=3000, timeout=200, keep=d,
+                            hardware='800xl', basic=True,
+                            # in BASIC's ROM once the boot's DOSINI has run (the
+                            # boot clears page 6, which held the start-up stub)
+                            done_cond='pc>=$A000 and pc<$C000 and db($0600)=0 and db($0618)!=0')
+        p = [] if r['state'] == 'done' else ['BASIC never started (%s)' % r['state']]
+        m, res = r['mem'], r['res']
+        if m is not None and res is not None:
+            for what, got, exp in (('TRAMSZ', m[0x06], 1), ('BASICF', m[0x3F8], 0), ('RAMTOP', m[0x6A], 0xA0),
+                                   ('DOSINI calls', res[24], 1), ('test disk passes', res[3], 0)):
+                if got != exp:
+                    p.append('%s: $%02X, want $%02X' % (what, got, exp))
+        if not r['commands'] or r['missed']:
+            p.append('%d D1: commands through the trap, %d past it' % (len(r['commands']), r['missed']))
+        print('%-28s %s  (%d D1: commands)' % (name, 'PASS' if not p else 'FAIL', len(r['commands'])))
         for x in p:
             print('    ' + x)
         fails += bool(p)
@@ -213,7 +247,7 @@ def main():
         xl = ostype == 'xl'	# (the XL OS's D2: timeout on the real SIO bus takes longer)
         r = run_altirra.run(a.rom, path, ostype, disks[fmt], mem='64K' if xl else mem, pal=pal, done=done,
                             frames=6000 if xl else 3000, timeout=300 if xl else 150, keep=d,
-                            hardware='800xl' if xl else '800')
+                            hardware='800xl' if xl else '800', basic=xl)
         p = check_testdisk(r, fmt, mem)
         n = len(r['commands'])
         print('%-28s %s  (%d D1: commands)' % (name, 'PASS' if not p else 'FAIL', n))

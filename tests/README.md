@@ -111,11 +111,14 @@ test disk (`altirra/atrtest.asm`, built by `altirra/mkatrtest.py` as SD, ED
 and DD images) boots through the SIO trap and checks SIO through it, then
 again after a warm start:
 - on an 800 at 16K to 48K, with each 400/800 OS;
-- on an 800XL with the XL OS (64K, BASIC off): every machine uses the trap;
+- on an 800XL with the XL OS (64K, BASIC on at power-on, as when a user
+  switches on): every machine uses the trap, and the cart's start-up stub
+  must turn BASIC off, also through the RESET pass;
 - from the menu, on an 800 and an 800XL (the menu must open the ATR and
-  mount it for the trap, and the disk must then boot; on the XL the harness
-  turns BASIC off as a user holding OPTION would, since the menu's software
-  cold start otherwise turns it on).
+  mount it for the trap, and the disk must then boot);
+- on an 800XL with OPTION held as the ATR starts (a copy of the ROM whose
+  stub reads 0 for CONSOL: a debugger breakpoint runs its commands too
+  late): BASIC must stay on, and the OS must start it after the boot.
 
 `--games` adds your own boot disks (25 seconds each, a screenshot each).
 That only shows whether each disk command succeeded; games that crash later
