@@ -27,6 +27,7 @@
 
 #include "atari_cart.h"
 #include "fatfs_disk.h"
+#include "flash_test.h"
 
 void cdc_task(void);
 
@@ -111,6 +112,22 @@ void tud_resume_cb(void)
 //--------------------------------------------------------------------+
 // USB CDC
 //--------------------------------------------------------------------+
+
+// the CDC transmit buffer is smaller than a line: send it in pieces
+static void cdc_puts(const char *s)
+{
+  int n = strlen(s);
+  for (int sent = 0, tries = 0; sent < n && tries < 1000; tries++)
+  {
+    sent += tud_cdc_write(s + sent, n - sent);
+    tud_cdc_write_flush();
+    tud_task();
+  }
+}
+
+// USB serial commands:
+//   ?  boot diagnostics, flash chip and RX sample delay
+//   F  flash read test at the cart's 250MHz clock (flash_test.c, ~10s)
 void cdc_task(void)
 {
   // connected() check for DTR bit
@@ -130,20 +147,20 @@ void cdc_task(void)
         // each miss is ~32 flash clocks = 128 system clocks (flash divider 4)
         uint32_t rosc_khz = frequency_count_khz(CLOCKS_FC0_SRC_VALUE_ROSC_CLKSRC);
         uint32_t div = rosc_hw->div & 0x1f, misses = boot_xip_acc - boot_xip_hit;
-        char line[200];
-        int n = snprintf(line, sizeof line,
+        char line[300];
+        snprintf(line, sizeof line,
           "A8PicoCart-400-800 boot: ring osc %lu kHz (/%lu); before main() %lu flash reads, %lu misses"
-          " = ~%lu ms of flash waits (~%lu ms with the old /16)\r\n",
+          " = ~%lu ms of flash waits (~%lu ms with the old /16); flash JEDEC id %06lx, RX sample delay %lu\r\n",
           (unsigned long)rosc_khz, (unsigned long)(div ? div : 32), (unsigned long)boot_xip_acc,
           (unsigned long)misses, (unsigned long)(rosc_khz ? misses * 128 / rosc_khz : 0),
-          (unsigned long)(rosc_khz && div ? misses * 128 * (16 / div) / rosc_khz : 0));
-        // the CDC transmit buffer is smaller than the line: send it in pieces
-        for (int sent = 0, tries = 0; sent < n && tries < 1000; tries++)
-        {
-          sent += tud_cdc_write(line + sent, n - sent);
-          tud_cdc_write_flush();
-          tud_task();
-        }
+          (unsigned long)(rosc_khz && div ? misses * 128 * (16 / div) / rosc_khz : 0),
+          (unsigned long)flash_jedec_id(), (unsigned long)flash_rx_sample_dly());
+        cdc_puts(line);
+        return;
+      }
+      if (memchr(buf, 'F', count))
+      {
+        flash_read_test(cdc_puts);
         return;
       }
 

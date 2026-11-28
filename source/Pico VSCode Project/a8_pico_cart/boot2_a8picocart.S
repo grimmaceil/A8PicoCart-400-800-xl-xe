@@ -9,8 +9,13 @@
 //   clk_sys/PICO_FLASH_SPI_CLKDIV (4), at most 24MHz. Once the clocks are up
 //   clk_sys runs from the PLL and the ROSC divider no longer matters (this code
 //   also runs again after every flash write; it is harmless then).
-// - the 1-cycle RX sample delay write is dropped to make room: as the SDK
-//   comment says, it has no effect unless PICO_FLASH_SPI_CLKDIV == 2.
+// - the 1-cycle RX sample delay is written just before the SSI is first
+//   enabled, reusing r1 = 1 there, to make room (4 bytes instead of 6). It
+//   matters here: the SDK comment says it has no effect unless
+//   PICO_FLASH_SPI_CLKDIV == 2, but that assumes a 125MHz clk_sys. The cart
+//   runs clk_sys at 250MHz, so the flash clock is 62.5MHz, the same as
+//   125MHz / 2. This code also runs again after every flash write (the
+//   SDK's flash_enable_xip_via_boot2), which restores it after those too.
 // Second stage boot code
 // Copyright (c) 2019-2021 Raspberry Pi (Trading) Ltd.
 // SPDX-License-Identifier: BSD-3-Clause
@@ -59,9 +64,6 @@
 #endif
 #if PICO_FLASH_SPI_CLKDIV & 1
 #error PICO_FLASH_SPI_CLKDIV must be even
-#endif
-#if PICO_FLASH_SPI_CLKDIV == 2
-#error boot2_a8picocart.S drops the RX sample delay, which PICO_FLASH_SPI_CLKDIV 2 needs
 #endif
 
 // Define interface width: single/dual/quad IO
@@ -144,9 +146,8 @@ regular_func _stage2_boot
     movs r1, #PICO_FLASH_SPI_CLKDIV
     str r1, [r3, #SSI_BAUDR_OFFSET]
 
-    // A8PicoCart: no 1-cycle RX sample delay; it only matters when
-    // PICO_FLASH_SPI_CLKDIV == 2 (see the top of the file)
-
+    // A8PicoCart: the 1-cycle RX sample delay is set below, just before the
+    // SSI is enabled (see the top of the file)
 
 // On QSPI parts we usually need a 01h SR-write command to enable QSPI mode
 // (i.e. turn WPn and HOLDn into IO2/IO3)
@@ -161,6 +162,10 @@ program_sregs:
 
      // Enable SSI and select slave 0
     movs r1, #1
+    // A8PicoCart: 1-cycle RX sample delay (r1 = 1), written while the SSI
+    // is still disabled
+    movs r2, #SSI_RX_SAMPLE_DLY_OFFSET  // == 0xf0 so need 8 bits of offset significance
+    str r1, [r3, r2]
     str r1, [r3, #SSI_SSIENR_OFFSET]
 
     // Check whether SR needs updating
