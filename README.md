@@ -4,7 +4,8 @@
 > Same PCB and Pico clone as the original; only the firmware changes. Flash
 > `firmware/a8_pico_cart.uf2` from this repository. On an XL/XE the bus
 > timing is the original's: the XL/XE emulation loops compile to the same
-> instructions as upstream's.
+> instructions as upstream's, except Microcalc, which no longer calls a
+> divide routine in flash in the middle of a bus cycle.
 >
 > **Why the original fails on a 400/800.** On the XL/XE, cartridge pin S is
 > PHI2, the clock the cart times every bus cycle from. On a stock 400 or 800,
