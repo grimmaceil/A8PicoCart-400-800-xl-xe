@@ -25,6 +25,7 @@ CART_CMD_ROOT_DIR = $4
 CART_CMD_SEARCH = $5
 CART_CMD_LOAD_SOFT_OS = $10
 CART_CMD_SOFT_OS_CHUNK = $11
+CART_CMD_MOUNT_ATR_400 = $24
 CART_CMD_RESET_FLASH = $F0
 CART_CMD_NO_CART = $FE
 CART_CMD_ACTIVATE_CART = $FF
@@ -91,6 +92,7 @@ sm_ptr = $58				; screen memory
 search_string = $600
 wait_for_cart = $620			; routine copied here
 reboot_to_selected_cart = $630		; routine copied here
+reboot_to_atr400 = $640			; routine copied here
 
 PMBuffer = $800
 Player0Data = $A00
@@ -140,6 +142,39 @@ GINTLK		equ $03FA
 TRIG3		equ $D013
 SDLSTL		equ $230
 CIOV		equ $E456
+
+; 400/800 ATR mode (see "400/800 ATR MODE" below and docs/atr-400-800.md)
+TRAMSZ		equ $06		; OS power-up: left cartridge present flag
+WARMST		equ $08
+POKMSK		equ $10
+STATUS		equ $30		; SIO status
+BUFRLO		equ $32		; SIO buffer pointer (word)
+BFENLO		equ $34		; SIO buffer end (word): our byte count
+RAMTOP		equ $6A
+VSEROR		equ $020C	; IRQ vector: POKEY wants the next serial output byte
+CDEVIC		equ $023A	; SIO command frame: device, command, aux1, aux2
+RAMSIZ		equ $02E4
+MEMTOP		equ $02E5
+DSTATS		equ $0303	; DCB: bit 7 data to device, bit 6 data from device
+DBUFLO		equ $0304
+DBYTLO		equ $0308
+STACKP		equ $0318	; SIO: stack pointer at entry
+AUDC1		equ $D201
+IRQEN		equ $D20E
+PBCTL		equ $D303	; PIA CB2 = SIO command line
+AtrStubAddress	equ $0600	; cold start only: hides the cartridge (RD5 low)
+
+; the cartridge's CCTL window in 400/800 ATR mode: $D500-$D5EF code (copied
+; by the firmware from this ROM at $BE00), $D5F0-$D5FF registers; keep in
+; step with AW_* in the firmware (atari_cart.c)
+AW_SAVEROR	equ $D5F0	; word: the OS's VSEROR, for other SIO devices
+AW_SAVEINI	equ $D5F2	; word: the program's DOSINI, run after ours on RESET
+AW_CFB		equ $D5F4	; 4 bytes: copy of CDEVIC..CAUX2 (device, command, aux1, aux2)
+AW_DATA		equ $D5F8	; sector buffer port: each access moves to the next byte
+AW_GO		equ $D5F9	; write: do the command; read: 0 while busy, then the SIO status
+AW_SHOW		equ $D5FA	; write 1: cartridge (this ROM) visible at $A000 (RD5 high); 0: hidden
+AW_REWIND	equ $D5FB	; write: AW_DATA back to the buffer's first byte
+AW_SIG		equ $D5FC	; 'A8PC' while the firmware is in 400/800 ATR mode
 
 ;	CIO Error Codes
 	.enum IOErr
@@ -195,7 +230,14 @@ Status	= $0D
 ;Cartridge initalization
 ;Only the minimum of the OS initialization is complete, you don't want to code here normally.
 init    .proc
-        rts
+	lda AW_SIG		; 400/800 ATR mode? (in menu mode these read 0)
+	cmp #'A'
+	bne x
+	lda AW_SIG+1
+	cmp #'8'
+	bne x
+	jmp atr400_init
+x       rts
         .endp ; proc init
 	
 ;Cartridge start
@@ -404,12 +446,26 @@ launch_xex
 	
 launch_atr
 	jsr disable_pmg
+	jsr has_ram_under_os
+	bcc launch_atr_400	; no RAM under the OS ROM: a 400/800
 	jsr copy_soft_rom
 	cmp #0
 	beq reboot_atr
 	jmp read_current_directory
 reboot_atr
 	jmp reboot_to_selected_cart
+
+launch_atr_400			; 400/800: the cartridge traps the ROM OS's SIO
+	lda #CART_CMD_MOUNT_ATR_400
+	jsr wait_for_cart
+	lda $D501
+	beq atr_400_ok
+	jsr setup_pmg
+	jsr display_error_msg_from_cart
+	jmp read_current_directory
+atr_400_ok
+	jsr copy_reboot_to_atr400
+	jmp reboot_to_atr400
 		
 search_pressed
 	jsr output_search_box
@@ -1050,6 +1106,59 @@ endoftext
 	jmp COLDSV
 	.endp
 
+.proc	copy_reboot_to_atr400
+	ldy #.len[RebootToAtr400Code]
+@
+	lda RebootToAtr400Code-1,y
+	sta reboot_to_atr400-1,y
+	dey
+	bne @-
+	rts
+	.endp
+
+; 400/800 ATR mode: the cartridge switches to it (its second core serves the
+; bus from then on), shown by the window signature; then cold start, so the
+; OS finds the cartridge and calls init (atr400_init)
+.proc RebootToAtr400Code
+	sei
+	lda #CART_CMD_ACTIVATE_CART
+	sta $D5DF
+@	lda AW_SIG
+	cmp #'A'
+	bne @-
+	lda AW_SIG+1
+	cmp #'8'
+	bne @-
+	jmp COLDSV
+	.endp
+
+; C = 1 if PORTB bit 0 switches RAM in under the OS ROM (XL/XE), else 0 (400/800,
+; where PORTB is joystick ports 3/4 and $E000 stays ROM)
+.proc	has_ram_under_os
+	php
+	sei
+	lda #0
+	sta NMIEN
+	lda PORTB
+	pha
+	and #$FE
+	sta PORTB
+	ldx #0
+	lda $E000
+	eor #$FF
+	sta $E000
+	cmp $E000
+	bne @+
+	inx
+@	pla
+	sta PORTB
+	lda #$40
+	sta NMIEN
+	plp
+	cpx #1
+	rts
+	.endp
+
 ; ************************ XEX LOADER ****************************
 
 .proc copy_XEX_loader
@@ -1480,7 +1589,216 @@ LoaderCodeSize	= EndLoaderCode-LoaderCode
 	opt f-
 	org LoaderCodeStart + LoaderCodeSize
 	opt f+
-	
+
+; ************************ 400/800 ATR MODE ****************************
+/*
+ A 400/800 has no RAM under its OS ROM, so the XL/XE way (a patched OS copied
+ there) can't work. Instead the cartridge traps the ROM OS's own SIO routine
+ for D1:. SIO sends a command frame from CDEVIC; the first "serial output
+ needed" IRQ of that frame lands in AtrTrap (VSEROR), which does the whole
+ command through the cartridge and leaves SIO the way SIO itself returns. Any
+ other device goes on to the OS's handler and the real SIO bus.
+
+ AtrTrap runs in the CCTL window ($D500-$D5FF), which the firmware's second
+ core keeps serving while its first core reads and writes the ATR file, so
+ it costs no Atari RAM. The window's code is assembled here for $D500 and
+ stored in this ROM at $BE00, where the firmware copies it from.
+
+ Start-up: after CART_CMD_MOUNT_ATR_400 and CART_CMD_ACTIVATE_CART the
+ cartridge shows this ROM at $A000 and the window, and the 6502 cold starts.
+ The OS finds the cartridge and calls init, before it boots disks:
+ atr400_init hooks VSEROR, then (from RAM) hides the cartridge and, on an
+ 800 with 48K, gives the program the RAM at $A000-$BFFF the way the OS would
+ have, and tells the OS there's no cartridge (TRAMSZ = 0). The OS then boots
+ D1: through the trap and runs DOSVEC. RESET resets VSEROR: AtrTrap keeps
+ AtrReset in DOSINI (in front of the program's own) to hook it again.
+ See docs/atr-400-800.md.
+*/
+
+.proc	atr400_init		; from the OS's power-up, in this ROM (RD5 high)
+	jsr AtrInstall
+	lda WARMST
+	bne warm
+	ldy #.len[AtrRamStub]-1	; cold start: page 6 is free
+@	lda AtrStubStart,y
+	sta AtrStubAddress,y
+	dey
+	bpl @-
+	jmp AtrRamStub
+warm	lda #0			; RESET with the cartridge visible (no RAM under
+	sta TRAMSZ		; it): no cartridge, so the OS runs DOSINI, DOSVEC
+	rts
+	.endp
+
+AtrStubStart
+	opt f-
+	org AtrStubAddress
+	opt f+
+
+.proc	AtrRamStub		; cold start, from RAM: hide the cartridge
+	lda #0
+	sta AW_SHOW		; RD5 low
+	ldx #$A0		; RAM at $A000-$BFFF now (an 800 with 48K)?
+	jsr ramtest
+	bne noram
+	ldx #$BF
+	jsr ramtest
+	bne noram
+	lda #0			; clear it, as the OS clears the RAM it finds
+	tay
+	sta $04
+	ldx #$A0
+	stx $05
+@	sta ($04),y
+	iny
+	bne @-
+	inc $05
+	ldx $05
+	cpx #$C0
+	bne @-
+	lda #$C0		; 48K, as the OS would have sized it
+	sta RAMSIZ
+	sta MEMTOP+1
+	sta RAMTOP
+	lda #0
+	sta MEMTOP
+	beq done
+noram	lda #1			; nothing there: stay visible, no RAM to conflict with
+	sta AW_SHOW
+done	lda #0
+	sta TRAMSZ		; no cartridge: the OS boots D1:, then runs DOSVEC
+	rts
+
+ramtest	stx $05			; Z = 1 if page X holds $55 and $AA
+	ldy #0
+	sty $04
+	lda #$55
+	sta ($04),y
+	cmp ($04),y
+	bne x
+	lda #$AA
+	sta ($04),y
+	cmp ($04),y
+x	rts
+	.endp
+
+	opt f-
+	org AtrStubStart + .len[AtrRamStub]
+	opt f+
+
+; ---- the CCTL window, $D500-$D5FF (stored at $BE00) ----
+	org $BDFF		; (a byte here makes MADS fill up to it)
+	.byte $FF
+AtrWinStart
+	opt f-
+	org $D500
+	opt f+
+
+.proc	AtrTrap			; VSEROR; the OS's IRQ handler pushed A
+	lda BUFRLO+1
+	cmp #>CDEVIC
+	bne chain
+	lda BUFRLO
+	cmp #<CDEVIC
+	bne chain		; not the first byte of a command frame
+	lda CDEVIC
+	cmp #$31
+	beq d1
+chain	jmp (AW_SAVEROR)	; not D1: the OS's handler, the real SIO bus
+
+d1	lda DOSINI+1		; keep AtrReset first in line for RESET (only
+	cmp #>AtrReset		; this window's code is at $D5xx)
+	beq hooked
+	mwa DOSINI AW_SAVEINI
+	mwa #AtrReset DOSINI
+hooked	ldx #3
+@	lda CDEVIC,x
+	sta AW_CFB,x
+	dex
+	bpl @-
+	lda DSTATS
+	sta AW_REWIND
+	bpl go
+	jsr xfer		; data to the drive: buffer -> cartridge
+go	sta AW_GO
+@	lda AW_GO
+	beq @-			; 0 while the cartridge works
+	sta STATUS
+	cmp #1
+	bne done
+	bit DSTATS
+	bvc done
+	jsr xfer		; data from the drive: cartridge -> buffer
+
+done	lda POKMSK		; leave SIO as SIO leaves (ROM $EA0D): serial
+	and #$C7		; IRQs and sound off, CRITIC off, Y = STATUS,
+	sta POKMSK		; returning to SIO's caller
+	sta IRQEN
+	lda #0
+	sta Critic
+	ldx #6
+@	sta AUDC1,x
+	dex
+	dex
+	bpl @-
+	lda #$3C
+	sta PBCTL		; command line off
+	ldx STACKP
+	txs
+	ldy STATUS
+	sty DSTATS
+	cli
+	rts
+
+xfer	mwa DBUFLO BUFRLO	; DBYT bytes between DBUF and AW_DATA,
+	lda DBYTLO		; direction from DSTATS bit 7
+	sta BFENLO		; bytes in the last page
+	ldx DBYTLO+1		; whole pages
+	ldy #0
+loop	txa
+	bne one
+	cpy BFENLO
+	beq x
+one	bit DSTATS
+	bmi out
+	lda AW_DATA
+	sta (BUFRLO),y
+	bvs next		; (a read: DSTATS bit 6 = 1)
+out	lda (BUFRLO),y
+	sta AW_DATA
+next	iny
+	bne loop
+	inc BUFRLO+1
+	dex
+	bpl loop		; (DBYT < 32K)
+x	rts
+	.endp
+
+.proc	AtrReset		; DOSINI: hook SIO again, then the program's DOSINI
+	jsr AtrInstall
+	jmp (AW_SAVEINI)
+	.endp
+
+.proc	AtrInstall		; VSEROR -> AtrTrap, once (no SIO is running now)
+	lda VSEROR+1
+	cmp #>AtrTrap
+	beq x
+	mwa VSEROR AW_SAVEROR
+	mwa #AtrTrap VSEROR
+x	rts
+	.endp
+
+AtrWinCodeEnd
+	.if AtrWinCodeEnd > AW_SAVEROR
+	.error "400/800 ATR window code overlaps its registers"
+	.endif
+	org AW_SIG
+	.byte 'A8PC'		; the firmware serves its own copy; this marks the image
+
+	opt f-
+	org AtrWinStart + $100
+	opt f+
+
 
 ; ************************ CARTRIDGE CONTROL BLOCK *****************
 
