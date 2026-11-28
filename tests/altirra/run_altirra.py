@@ -49,11 +49,11 @@ def percom(nsec, secsize):
     return [1, 1, nsec >> 8, nsec & 0xFF, 0, dens, secsize >> 8, secsize & 0xFF]
 
 
-def make_device(path, disksize, secsize, nsec, busy, wbusy, menu=False):
+def make_device(path, disksize, secsize, nsec, busy, wbusy, menu=False, basic=False):
     stat0 = 0x20 if secsize == 256 else (0x80 if nsec == 1040 else 0)
     text = open(os.path.join(HERE, 'a8pc400.atdevice.in')).read()
     subs = {'DISKSIZE': disksize, 'SECSIZE': secsize, 'NSEC': nsec, 'BUSY': busy, 'WBUSY': wbusy,
-            'STAT0': stat0, 'MENU': int(menu)}
+            'STAT0': stat0, 'MENU': int(menu), 'BASIC': int(basic)}
     for i, v in enumerate(percom(nsec, secsize)):
         subs['PC%d' % i] = v
     for k, v in subs.items():
@@ -79,7 +79,7 @@ def kill_ours():
 
 def run(rom, osrom, ostype, atr, mem='48K', pal=False, done=None, frames=3000, timeout=240,
         busy=2000, wbusy=20000, keep=None, trace=True, extra_cmds=(), shot=None, menu=False,
-        hardware='800', basic=False, done_cond=None):
+        hardware='800', basic=False, done_cond=None, basic_rom=None):
     d = keep or tempfile.mkdtemp(prefix='a8pc400-')
     os.makedirs(d, exist_ok=True)
     hooked, trapdone = TRAP_HOOKED, TRAP_DONE
@@ -93,8 +93,14 @@ def run(rom, osrom, ostype, atr, mem='48K', pal=False, done=None, frames=3000, t
                 trapdone = int(parts[1], 16)
     shutil.copy(rom, os.path.join(d, 'a8pc.rom'))
     shutil.copy(atr, os.path.join(d, 'disk.atr'))
+    # the 400/800's BASIC image from /BASIC-ROM, if the cart has one
+    if basic_rom:
+        shutil.copy(basic_rom, os.path.join(d, 'basic.rom'))
+    else:
+        open(os.path.join(d, 'basic.rom'), 'wb').write(bytes(8192))
     disksize, secsize, nsec = geometry(atr)
-    make_device(os.path.join(d, 'a8pc.atdevice'), disksize, secsize, nsec, busy, wbusy, menu)
+    make_device(os.path.join(d, 'a8pc.atdevice'), disksize, secsize, nsec, busy, wbusy, menu,
+                basic_rom is not None)
     osdata = open(osrom, 'rb').read()
     assert len(osdata) == (16384 if ostype == 'xl' else 10240), 'OS ROM size'
     nmi = osdata[-6] | osdata[-5] << 8	# $FFFA

@@ -907,6 +907,7 @@ void __ram_deferred_func(ENGINE(emulate_atr400))() {
 	RD4_LOW;
 	RD5_HIGH;
 	bool show = true;
+	const uint8_t *rom = boot_rom;	// at $A000 while shown: this ROM, or the 400/800's BASIC
 	uint32_t idx = 0;
 	uint32_t pins, last;
 	uint16_t addr;
@@ -943,8 +944,9 @@ void __ram_deferred_func(ENGINE(emulate_atr400))() {
 						atr_go_seq++;
 						__sev();			// wake core 0
 					}
-					else if (addr == AW_SHOW) {
-						show = data & 1;
+					else if (addr == AW_SHOW) {	// 1: this ROM, 2: BASIC, 0: neither
+						show = (data & 3) != 0;
+						rom = (data & 2) && atr_basic_rom ? atr_basic_rom : boot_rom;
 						if (show) RD5_HIGH; else RD5_LOW;
 					}
 					else if (addr == AW_REWIND)
@@ -957,10 +959,10 @@ void __ram_deferred_func(ENGINE(emulate_atr400))() {
 			atr_win[AW_DATA] = atr_buf[idx & (ATR_BUF_SIZE - 1)];
 		}
 		else if (!(pins & S5_GPIO_MASK) && show)
-		{	// boot ROM read
+		{	// boot ROM (or BASIC) read
 			SET_DATA_MODE_OUT;
 			addr = pins & ADDR_GPIO_MASK;
-			gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(boot_rom[addr])) << 13);
+			gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(rom[addr])) << 13);
 			WAIT_PHI2_LOW();
 			SET_DATA_MODE_IN;
 		}

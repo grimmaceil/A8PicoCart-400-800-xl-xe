@@ -30,6 +30,7 @@ target_sources(a8_pico_cart PUBLIC
     ${CMAKE_CURRENT_LIST_DIR}/main.c
     ${CMAKE_CURRENT_LIST_DIR}/atari_cart.c
     ${CMAKE_CURRENT_LIST_DIR}/atr_sio.c
+    ${CMAKE_CURRENT_LIST_DIR}/basic_rom.c
     ${CMAKE_CURRENT_LIST_DIR}/msc_disk.c
     ${CMAKE_CURRENT_LIST_DIR}/usb_descriptors.c
     ${CMAKE_CURRENT_LIST_DIR}/fatfs_disk.c

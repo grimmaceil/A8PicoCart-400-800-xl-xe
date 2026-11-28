@@ -16,13 +16,17 @@
 //   $D5F9        AW_GO: write = do the command; read = 0 for @BUSY@ cycles
 //                (@WBUSY@ for writes), as the firmware's core 0 is busy, then
 //                the SIO status
-//   $D5FA        AW_SHOW, $D5FB AW_REWIND; $D5FC-$D5FF 'A8PC'
+//   $D5FA        AW_SHOW: 1 the boot ROM at $A000, 2 the BASIC image
+//                (basic.rom, with BASIC = @BASIC@), 0 neither; reads 2 if
+//                there's a BASIC image, else 0
+//   $D5FB        AW_REWIND; $D5FC-$D5FF 'A8PC'
 //
 // The disk commands follow the firmware's atr_sio.c.
 
 option "name": "A8PicoCart 400/800 ATR mode (test model)";
 
 Segment rom: { size: 8192, source: "a8pc.rom" };
+Segment basic: { size: 8192, source: "basic.rom" };
 Segment win: { size: 256 };
 Segment d5: { size: 256 };
 Segment buf: { size: 1024 };
@@ -53,6 +57,11 @@ MemoryLayer cart: {
 function void atr_mode() {
 	menu = 0;
 	win.copy(0, rom, $1E00, 256);
+	if (@BASIC@)
+		win.write_byte($FA, 2);
+	else
+		win.write_byte($FA, 0);
+	cart.set_segment_and_offset(rom, 0);
 	cart.set_modes(1, 1);
 	idx = 0;
 	status = 0;
@@ -196,9 +205,13 @@ function void cctl_write() {
 		t_go = $timestamp;
 		do_command();
 	} else if (ra == $FA) {
-		if (wv & 1)
+		if (wv & 3) {
+			if ((wv & 2) && @BASIC@)
+				cart.set_segment_and_offset(basic, 0);
+			else
+				cart.set_segment_and_offset(rom, 0);
 			cart.set_modes(1, 1);
-		else
+		} else
 			cart.set_modes(0, 0);
 	} else if (ra == $FB)
 		idx = 0;

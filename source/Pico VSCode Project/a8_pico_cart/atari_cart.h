@@ -19,6 +19,7 @@
 
 void atari_cart_power_on(void);	// first thing in main(): RD5 high (see atari_cart.c)
 void atari_cart_usb_mode(void);		// not on an Atari after all: RD4/RD5 let go
+void basic_rom_folder_init(void);	// on USB: /BASIC-ROM and its README, if missing
 void atari_cart_main();
 
 #endif

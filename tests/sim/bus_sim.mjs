@@ -198,7 +198,9 @@ if (engineOpt) {
 			else if (r < 10) { const a = [0xf0 + (rnd() & 7), AW_SHOW, AW_REWIND, 0xfc + (rnd() & 3)][rnd() & 3]; cctlR(a, win[a]); }
 			else if (r < 11) cctlW(rnd() % 0xf0, rnd() & 0xff);	// code: not writable
 			else if (r < 12) cctlW(0xfc + (rnd() & 3), rnd() & 0xff);	// signature: not writable
-			else if (r < 13) { const d = rnd() & 0xff; cctlW(AW_SHOW, d); show = !!(d & 1); ram('r', 0x0601); rd5(); }
+			// AW_SHOW: 1 the boot ROM, 2 the 400/800's BASIC (none loaded here: the
+			// boot ROM again), 0 neither
+			else if (r < 13) { const d = rnd() & 0xff; cctlW(AW_SHOW, d); show = (d & 3) !== 0; ram('r', 0x0601); rd5(); }
 			else if (r < 14) { cctlW(AW_REWIND, rnd() & 0xff); idx = 0; }
 			else if (r < 17) { cctlR(AW_DATA, buf[idx & 1023]); idx++; }
 			else if (r < 19) { const d = rnd() & 0xff; cctlW(AW_DATA, d); buf[idx & 1023] = d; idx++; }

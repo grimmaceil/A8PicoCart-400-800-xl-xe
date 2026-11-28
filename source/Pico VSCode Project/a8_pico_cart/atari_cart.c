@@ -50,6 +50,7 @@
 #include "fatfs_disk.h"
 #include "bus_timing.h"
 #include "atr_sio.h"
+#include "basic_rom.h"
 
 #define ALL_GPIO_MASK   	0x3FFFFFFF
 #define ADDR_GPIO_MASK  	0x00001FFF
@@ -432,6 +433,72 @@ int mount_atr(char *filename) {
 	return 0;
 }
 
+/*
+ BASIC for ATRs on a 400/800 (basic_rom.h): its BASIC is a cartridge, and
+ this cart has the slot, so the user puts an 8K image in /BASIC-ROM. Loaded
+ when an ATR is mounted (the file system is mounted then) into the end of
+ cart_ram, which ATR mode doesn't use; emulate_atr400 serves it at $A000
+ when the start-up stub writes AW_SHOW = 2 (OPTION held, and a 400/800 OS).
+ NULL if there's none, or it isn't an 8K cartridge image.
+*/
+static const uint8_t *load_basic_rom(void)
+{
+	static char best[sizeof(BASIC_ROM_DIR) + 1 + FF_MAX_LFN + 1];
+	uint8_t *image = &cart_ram[sizeof(cart_ram) - BASIC_ROM_SIZE];
+	int best_rank = 3;
+	DIR dir;
+	FILINFO fno;
+	if (f_opendir(&dir, BASIC_ROM_DIR) != FR_OK)
+		return NULL;
+	while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0]) {
+		int rank = basic_rom_rank(fno.fname);
+		if (!(fno.fattrib & (AM_DIR | AM_HID | AM_SYS)) && rank >= 0 && rank < best_rank) {
+			best_rank = rank;
+			snprintf(best, sizeof(best), "%s/%s", BASIC_ROM_DIR, fno.fname);
+		}
+	}
+	f_closedir(&dir);
+	if (best_rank > 2)
+		return NULL;
+	FIL fil;
+	uint8_t head[CAR_HEADER_SIZE] = {0};
+	UINT br;
+	if (f_open(&fil, best, FA_READ) != FR_OK)
+		return NULL;
+	bool ok = f_read(&fil, head, sizeof(head), &br) == FR_OK;
+	int offset = ok ? basic_rom_offset(best, f_size(&fil), head) : -1;
+	ok = offset >= 0 && f_lseek(&fil, offset) == FR_OK &&
+		f_read(&fil, image, BASIC_ROM_SIZE, &br) == FR_OK && br == BASIC_ROM_SIZE;
+	f_close(&fil);
+	return ok && basic_rom_image_ok(image) ? image : NULL;
+}
+
+// On USB: /BASIC-ROM and its README, whichever isn't there, so the user
+// knows where the 400/800's BASIC goes
+void basic_rom_folder_init(void)
+{
+	FILINFO fno;
+	if (f_mount(&FatFs, "", 1) != FR_OK)
+		return;
+	FRESULT r = f_stat(BASIC_ROM_DIR, &fno);
+	if (r == FR_NO_FILE)
+		r = f_mkdir(BASIC_ROM_DIR);
+	if (r == FR_OK && f_stat(BASIC_ROM_DIR "/README.TXT", &fno) == FR_NO_FILE) {
+		FIL fil;
+		UINT bw;
+		if (f_open(&fil, BASIC_ROM_DIR "/README.TXT", FA_WRITE | FA_CREATE_NEW) == FR_OK) {
+			// from RAM: FatFs writes whole sectors straight from the caller's
+			// buffer, and flash can't be read while it's being programmed (a
+			// const in flash hung the Pico here). cart_ram is free on USB.
+			size_t n = strlen(basic_rom_readme);
+			memcpy(cart_ram, basic_rom_readme, n);
+			f_write(&fil, cart_ram, n, &bw);
+			f_close(&fil);
+		}
+	}
+	f_mount(0, "", 1);
+}
+
 int read_atr_sector(uint16_t sector, uint8_t page, uint8_t *buf) {
 	// returns 0 for success or error code
 	// 1 = no ATR mounted, 2 = invalid sector
@@ -661,7 +728,9 @@ cleanup:
    $F8      AW_DATA: the sector buffer, moving on one byte per read or write
    $F9      AW_GO: a write starts the command in $F4-$F7; reads give 0 until
             it's done, then the SIO status
-   $FA      AW_SHOW: write 1/0: the boot ROM visible at $A000 (RD5) or not
+   $FA      AW_SHOW: write 1: the boot ROM visible at $A000 (RD5 high); 2:
+            the 400/800's BASIC there instead (load_basic_rom); 0: nothing.
+            Reads 2 if there is that BASIC, else 0
    $FB      AW_REWIND: write: AW_DATA back to the first byte
    $FC-$FF  'A8PC'
 */
@@ -678,6 +747,7 @@ cleanup:
 uint8_t atr_win[256];
 uint8_t atr_buf[ATR_BUF_SIZE];
 volatile uint32_t atr_go_seq;	// core 1 counts AW_GO writes; core 0 answers the latest
+const uint8_t *atr_basic_rom;	// the 400/800's BASIC from /BASIC-ROM, or NULL
 
 /* ---- Pass 1, XL/XE: pin S is PHI2. Exactly the original loops. ---- */
 #define ENGINE(name)				name
@@ -1044,7 +1114,9 @@ static int atr400_write_page(void *ctx, uint32_t sector, uint8_t page, const uin
 static int atr400_format(void *ctx)
 {
 	(void)ctx;
-	static const uint8_t zero[512];
+	// in RAM, not const: FatFs writes whole sectors straight from it, and
+	// flash can't be read while it's being programmed
+	static uint8_t zero[512];
 	MountedATR *m = &mountedATRs[0];
 	UINT bw;
 	if (f_lseek(&m->fil, ATR_HEADER_SIZE) != FR_OK)
@@ -1089,6 +1161,7 @@ void atr400_run(void)
 	};
 	memcpy(atr_win, &boot_rom[ATR_WIN_ROM_OFFSET], sizeof(atr_win));
 	atr_win[AW_GO] = 0;
+	atr_win[AW_SHOW] = atr_basic_rom ? 2 : 0;	// (writes don't change it)
 	uint32_t done_seq = atr_go_seq;
 
 	// core 1 wins RAM bank conflicts with core 0's file system work
@@ -1537,6 +1610,7 @@ void __not_in_flash_func(atari_cart_main)()
 				ret = mount_atr(path);
 			}
 			if (ret == 0) {
+				atr_basic_rom = load_basic_rom();
 				cartType = CART_TYPE_ATR_400;
 				cart_d5xx[0x01] = 0;
 			}

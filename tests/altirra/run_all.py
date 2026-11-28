@@ -67,6 +67,52 @@ def rom_labels(rom):
     return labels
 
 
+def option_held_rom(rom, d):
+    """A copy of the ROM whose start-up stub reads 0 for CONSOL (OPTION held;
+    a debugger breakpoint there runs its commands too late), with its labels."""
+    os.makedirs(d, exist_ok=True)
+    lab = rom_labels(rom)
+    data = bytearray(open(rom, 'rb').read())
+    at = lab['ATRSTUBSTART'] - 0xA000 + lab['ATRRAMSTUB.OPTKEY'] - 3 - lab['ATRRAMSTUB']
+    assert data[at:at + 3] == b'\xAD\x1F\xD0', 'lda CONSOL not before ATRRAMSTUB.OPTKEY'
+    data[at:at + 3] = b'\xA9\x00\xEA'	# lda #0, nop
+    out = os.path.join(d, 'option-held.rom')
+    open(out, 'wb').write(data)
+    shutil.copy(os.path.splitext(rom)[0] + '.lab', os.path.splitext(out)[0] + '.lab')
+    return out
+
+
+def fake_basic(path):
+    """An 8K cartridge standing in for BASIC (none is distributed with the
+    tests): its start, $A000, is a JMP to itself; init an RTS at $BFF0; flags
+    $05 (boot the disk, then start the cartridge), as Atari BASIC's."""
+    data = bytearray(b'\xFF' * 8192)
+    data[0:3] = b'\x4C\x00\xA0'
+    data[0x1FF0] = 0x60
+    data[0x1FFA:0x2000] = bytes([0x00, 0xA0, 0x00, 0x05, 0xF0, 0xBF])
+    open(path, 'wb').write(data)
+    return path
+
+
+def check_basic_started(r):
+    """A run that should end in BASIC after the boot (done_cond BASIC_STARTED)."""
+    p = [] if r['state'] == 'done' else ['BASIC never started (%s)' % r['state']]
+    m, res = r['mem'], r['res']
+    if m is not None and res is not None:
+        for what, got, exp in (('TRAMSZ', m[0x06], 1), ('RAMTOP', m[0x6A], 0xA0),
+                               ('DOSINI calls', res[24], 1), ('test disk passes', res[3], 0)):
+            if got != exp:
+                p.append('%s: $%02X, want $%02X' % (what, got, exp))
+    if not r['commands'] or r['missed']:
+        p.append('%d D1: commands through the trap, %d past it' % (len(r['commands']), r['missed']))
+    return p
+
+
+# in a cartridge's ROM once the boot's DOSINI has run (the boot clears page 6,
+# which held the start-up stub)
+BASIC_STARTED = 'pc>=$A000 and pc<$C000 and db($0600)=0 and db($0618)!=0'
+
+
 def menu_commands(log):
     """Commands the menu sent through wait_for_cart (the trace's "? @a+$C0000")."""
     out = []
@@ -209,31 +255,37 @@ def main():
     if 'XL OS' in oses and not (a.only and a.only not in name):
         path, ostype = oses['XL OS']
         d = os.path.join(out, name.replace(' ', '_'))
-        # OPTION held: a copy of the ROM whose start-up stub reads 0 for CONSOL
-        # (a debugger breakpoint there runs its commands too late)
+        r = run_altirra.run(option_held_rom(a.rom, d), path, 'xl', disks['sd'], mem='64K', frames=3000,
+                            timeout=200, keep=d, hardware='800xl', basic=True, done_cond=BASIC_STARTED)
+        p = check_basic_started(r)
+        if r['mem'] is not None and r['mem'][0x3F8] != 0:
+            p.append('BASICF: $%02X, want $00' % r['mem'][0x3F8])
+        print('%-28s %s  (%d D1: commands)' % (name, 'PASS' if not p else 'FAIL', len(r['commands'])))
+        for x in p:
+            print('    ' + x)
+        fails += bool(p)
+
+    # a 400/800 with a BASIC image in the cart's /BASIC-ROM: with OPTION held
+    # the cart shows it at $A000, and the OS starts it after the boot; with
+    # OPTION up, or OPTION held and no image, the disk boots as before
+    for name, held, basic_img in (('800 OS-B BASIC-ROM OPTION held', True, True),
+                                  ('800 OS-B BASIC-ROM OPTION up', False, True),
+                                  ('800 OS-B no BASIC-ROM OPTION held', True, False)):
+        if 'OS-B NTSC' not in oses or (a.only and a.only not in name):
+            continue
+        path, ostype = oses['OS-B NTSC']
+        d = os.path.join(out, name.replace(' ', '_'))
         os.makedirs(d, exist_ok=True)
-        lab = rom_labels(a.rom)
-        rom = bytearray(open(a.rom, 'rb').read())
-        at = lab['ATRSTUBSTART'] - 0xA000 + lab['ATRRAMSTUB.OPTKEY'] - 3 - lab['ATRRAMSTUB']
-        assert rom[at:at + 3] == b'\xAD\x1F\xD0', 'lda CONSOL not before ATRRAMSTUB.OPTKEY'
-        rom[at:at + 3] = b'\xA9\x00\xEA'	# lda #0, nop
-        optrom = os.path.join(d, 'option-held.rom')
-        open(optrom, 'wb').write(rom)
-        shutil.copy(os.path.splitext(a.rom)[0] + '.lab', os.path.splitext(optrom)[0] + '.lab')
-        r = run_altirra.run(optrom, path, 'xl', disks['sd'], mem='64K', frames=3000, timeout=200, keep=d,
-                            hardware='800xl', basic=True,
-                            # in BASIC's ROM once the boot's DOSINI has run (the
-                            # boot clears page 6, which held the start-up stub)
-                            done_cond='pc>=$A000 and pc<$C000 and db($0600)=0 and db($0618)!=0')
-        p = [] if r['state'] == 'done' else ['BASIC never started (%s)' % r['state']]
-        m, res = r['mem'], r['res']
-        if m is not None and res is not None:
-            for what, got, exp in (('TRAMSZ', m[0x06], 1), ('BASICF', m[0x3F8], 0), ('RAMTOP', m[0x6A], 0xA0),
-                                   ('DOSINI calls', res[24], 1), ('test disk passes', res[3], 0)):
-                if got != exp:
-                    p.append('%s: $%02X, want $%02X' % (what, got, exp))
-        if not r['commands'] or r['missed']:
-            p.append('%d D1: commands through the trap, %d past it' % (len(r['commands']), r['missed']))
+        rom = option_held_rom(a.rom, d) if held else a.rom
+        img = fake_basic(os.path.join(d, 'fake-basic.rom')) if basic_img else None
+        if held and basic_img:
+            r = run_altirra.run(rom, path, ostype, disks['sd'], frames=3000, timeout=150, keep=d,
+                                basic_rom=img, done_cond=BASIC_STARTED)
+            p = check_basic_started(r)
+        else:
+            r = run_altirra.run(rom, path, ostype, disks['sd'], done=done, frames=3000, timeout=150, keep=d,
+                                basic_rom=img)
+            p = check_testdisk(r, 'sd', '48K')
         print('%-28s %s  (%d D1: commands)' % (name, 'PASS' if not p else 'FAIL', len(r['commands'])))
         for x in p:
             print('    ' + x)

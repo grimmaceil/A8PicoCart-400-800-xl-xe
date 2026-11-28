@@ -13,7 +13,9 @@ Host `gcc` tests of `bus_timing_classify()`, the rule that tells PHI2 (XL/XE)
 from RASTIME (400/800) on cartridge pin S and picks the bus sample point, and
 of `atr_sio.c`, the drive behind the 400/800 ATR mode
 ([docs/atr-400-800.md](../docs/atr-400-800.md)): every disk command on
-in-memory SD, ED, DD and 512-byte-sector images.
+in-memory SD, ED, DD and 512-byte-sector images. And of `basic_rom.c`: which
+file in `/BASIC-ROM` is the 400/800's BASIC (`*.rom`, then `*.bin`, then
+`*.car` without its header), and the README the firmware writes there.
 
 ## Bus simulation: `sim/run_all.sh`
 
@@ -118,7 +120,12 @@ again after a warm start:
   mount it for the trap, and the disk must then boot);
 - on an 800XL with OPTION held as the ATR starts (a copy of the ROM whose
   stub reads 0 for CONSOL: a debugger breakpoint runs its commands too
-  late): BASIC must stay on, and the OS must start it after the boot.
+  late): BASIC must stay on, and the OS must start it after the boot;
+- on an 800 with a BASIC image in the cart's `/BASIC-ROM` (a stand-in
+  cartridge, `fake_basic`: no BASIC is distributed with the tests): with
+  OPTION held the cart must show it at $A000 and the OS start it after the
+  boot; with OPTION up, or OPTION held and no image, the test disk must run
+  as before.
 
 `--games` adds your own boot disks (25 seconds each, a screenshot each).
 That only shows whether each disk command succeeded; games that crash later

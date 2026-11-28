@@ -178,7 +178,8 @@ AW_SAVEINI	equ $D5F2	; word: the program's DOSINI, run after ours on RESET
 AW_CFB		equ $D5F4	; 4 bytes: copy of CDEVIC..CAUX2 (device, command, aux1, aux2)
 AW_DATA		equ $D5F8	; sector buffer port: each access moves to the next byte
 AW_GO		equ $D5F9	; write: do the command; read: 0 while busy, then the SIO status
-AW_SHOW		equ $D5FA	; write 1: cartridge (this ROM) visible at $A000 (RD5 high); 0: hidden
+AW_SHOW		equ $D5FA	; write 1: cartridge (this ROM) visible at $A000 (RD5 high); 0: hidden;
+				; 2: the 400/800's BASIC there instead (reads 2 if the cart has one)
 AW_REWIND	equ $D5FB	; write: AW_DATA back to the buffer's first byte
 AW_SIG		equ $D5FC	; 'A8PC' while the firmware is in 400/800 ATR mode
 
@@ -1621,7 +1622,10 @@ LoaderCodeSize	= EndLoaderCode-LoaderCode
  boot disks are games, and with BASIC on they end in READY, ERROR 12 or
  "remove cartridge". Holding OPTION while choosing the ATR keeps BASIC on
  instead (the OS's own rule reversed), for BASIC disks: the OS then boots D1:
- and starts BASIC (TRAMSZ = 1), as it would without this cartridge.
+ and starts BASIC (TRAMSZ = 1), as it would without this cartridge. A
+ 400/800's BASIC is a cartridge, so with OPTION held the cartridge shows
+ the user's BASIC image (from /BASIC-ROM on it) at $A000 instead of this ROM,
+ if it has one; the rest is as on the XL/XE.
  See docs/atr-400-800.md.
 */
 
@@ -1650,12 +1654,14 @@ AtrStubStart
 	php			; XL/XE: with I set the OS skips its deferred VBI,
 	sei			; whose TRIG3 = GINTLK check would halt the machine
 				; until GINTLK is set again below
+	lda CONSOL		; BASIC off unless OPTION is held (the OS's rule
+optkey	and #4			; reversed: most boot disks are games)
+	tay			; Y = 0: OPTION held
 	lda COLDSV+2		; an XL/XE OS? (its cold start is below $D800, where
 	cmp #$D8		; a 400/800's OS ROM starts)
-	bcs hide
-	lda CONSOL		; BASIC off unless OPTION is held: the OS's rule
-optkey	and #4			; reversed. BASICF keeps it so through RESET (the
-	lsr			; XL OS's warm start sets PORTB from it)
+	bcs os800
+	tya			; XL/XE: its own BASIC. BASICF keeps it so through
+	lsr			; RESET (the XL OS's warm start sets PORTB from it)
 	lsr
 	sta BASICF		; 1 = off (OPTION up), 0 = on (OPTION held)
 	asl
@@ -1664,6 +1670,14 @@ optkey	and #4			; reversed. BASICF keeps it so through RESET (the
 	and #$FD
 	ora $04
 	sta PORTB		; bit 1 = 1: BASIC off
+	jmp hide
+os800	tya			; 400/800: OPTION held, and a BASIC image in the
+	bne hide		; cartridge's /BASIC-ROM (AW_SHOW reads 2)? Then the
+	lda AW_SHOW		; cartridge shows that at $A000 instead of this ROM:
+	cmp #2			; it's the BASIC cartridge as well, for disks that
+	bne hide		; need BASIC
+	sta AW_SHOW
+	jmp noram		; TRAMSZ = 1, BASIC's init
 hide	lda #0
 	sta AW_SHOW		; RD5 low
 	ldx #$A0		; RAM at $A000-$BFFF now (an 800 with 48K, an XL/XE
@@ -1694,7 +1708,7 @@ hide	lda #0
 	tax			; TRAMSZ = 0: no cartridge, the OS boots D1:, then
 	beq done		; runs DOSVEC
 noram	ldx #1
-	lda $BFFC		; a ROM there instead (XL/XE BASIC, OPTION held)?
+	lda $BFFC		; a ROM there instead (BASIC: OPTION held)?
 	beq done		; $00, the OS's own cartridge test: keep this one
 				; hidden; TRAMSZ = 1: the OS boots D1:, then starts
 				; BASIC, as without this cartridge
