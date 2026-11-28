@@ -67,6 +67,11 @@ for (let off = 0; off + 512 <= uf2.length; off += 512) {
 	mcu.flash.set(uf2.subarray(off + 32, off + 32 + size), target - 0x10000000);
 }
 mcu.core.PC = 0x10000000;
+// reset=por|run: what CHIP_RESET says about the last reset (the firmware waits
+// for the Atari to settle only after a power-on). rp2040js doesn't model the
+// register: it reads as all ones, i.e. HAD_RUN, unless set here.
+const resetOpt = (opts.find((x) => x.startsWith('reset=')) || 'reset=run').slice(6);
+mcu.peripherals[0x40064].readUint32 = (offset) => (offset === 8 ? (resetOpt === 'por' ? 0x100 : 0x10000) : 0);
 // fs=<image>: a flash file system (tests/mkflashfs.c) at HW_FLASH_STORAGE_BASE
 const fsOpt = opts.find((x) => x.startsWith('fs='));
 if (fsOpt) mcu.flash.set(readFileSync(fsOpt.slice(3)), 1024 * 1024);
@@ -277,6 +282,14 @@ add({ addr: 0xd5df, region: 'cctl', rw: 0, data: 0x04 });
 for (let i = 0; i < 4000; i++) add({ addr: 0xd500, region: 'cctl', rw: 1, poll: 0x11 });
 // 5. and the menu ROM still reads correctly afterwards
 for (let i = 0; i < 32; i++) cartRead(rnd() & 0x1fff);
+// badcmd: ACTIVATE_CART ($FF) with no cart chosen and no NO_CART before it,
+// as a misread command byte would be: the cart must stay and say so
+if (opts.includes('badcmd')) {
+	command(0xff, 4000);
+	add({ addr: 0xd501, region: 'cctl', rw: 1, expect: 1, what: 'bad command: error flag' });
+	[...'Ignored cmd FF'].forEach((ch, i) => add({ addr: 0xd502 + i, region: 'cctl', rw: 1, expect: ch.charCodeAt(0), what: `bad command: message[${i}]` }));
+	for (let i = 0; i < 16; i++) cartRead(rnd() & 0x1fff);
+}
 }
 
 // ---- bus state as a function of time ----
@@ -435,7 +448,7 @@ if (rd5At !== null && rd5At > RD5_BY) fail(`RD5 high at ${(rd5At / 1e6).toFixed(
 const ok = timingOk && (readyOnly || (results.readsBad === 0 && results.contention === 0 && results.actionsBad === 0 && actionsRun === actions && (engine || results.pollAnswered) && results.pollBad === 0 && results.readsOk === 2 * reads));
 const g = (n) => (symbols[n] !== undefined ? readRam32(symbols[n]) : '?');
 const ms = (t) => (t === null ? 'never' : (t / 1e6).toFixed(2) + 'ms');
-console.log(`${uf2Path.split(/[\\/]/).pop()}${engine ? `  ${engine.fn}(${engine.arg})` : ''}  pin S = ${mode === 'xl' ? 'PHI2 (XL/XE)' : `RASTIME (400/800, low ${RAS_LOW}ns)`}  period ${T.toFixed(1)}ns  tADS ${T_ADS}ns${CLOCK_START ? `  clock from ${CLOCK_START / 1e6}ms` : ''}`);
+console.log(`${uf2Path.split(/[\\/]/).pop()}${engine ? `  ${engine.fn}(${engine.arg})` : ''}  pin S = ${mode === 'xl' ? 'PHI2 (XL/XE)' : `RASTIME (400/800, low ${RAS_LOW}ns)`}  period ${T.toFixed(1)}ns  tADS ${T_ADS}ns${CLOCK_START ? `  clock from ${CLOCK_START / 1e6}ms` : ''}  ${resetOpt === 'por' ? 'power-on' : 'RUN pin'} reset`);
 console.log(`  RD5 high at ${ms(rd5At)}${rd5Drops ? `, dropped ${rd5Drops}x` : ''}; menu served at ${ms(readyAt)} simulated;  firmware: ras_mode=${g('ras_mode') === '?' ? '?' : g('ras_mode') & 0xff} measured low/period=${g('measured_s_low')}/${g('measured_s_period')} cycles, sample delay ${g('ras_sample_delay')}`);
 if (!readyOnly) {
 console.log(`  cart/CCTL reads correct: ${results.readsOk / 2}/${reads}  (wrong ${results.readsBad})`);

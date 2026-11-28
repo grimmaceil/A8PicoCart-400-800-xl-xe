@@ -14,25 +14,28 @@ fails=0
 run() { node bus_sim.mjs "$@" || { echo "  ^^^ UNEXPECTED RESULT"; fails=$((fails+1)); }; echo; }
 
 echo "### this firmware"
-# RD5 high first thing in main(), and kept high until the menu is served
-run "$NEW" ras expect-pass "$NEWMAP" rd5by=1
+# RD5 high first thing in main(), and kept high until the menu is served;
+# reset=por: after a power-on the cart measures until 200ms, then serves
+run "$NEW" ras expect-pass "$NEWMAP" rd5by=1 reset=por readyby=300
 run "$NEW" ras expect-pass "$NEWMAP" td=70
 run "$NEW" ras expect-pass "$NEWMAP" td=130
 run "$NEW" ras expect-pass "$NEWMAP" period="$PAL"
 run "$NEW" ras expect-pass "$NEWMAP" tads=200
-run "$NEW" xl expect-pass "$NEWMAP"
+run "$NEW" xl expect-pass "$NEWMAP" reset=por
 run "$NEW" xl expect-pass "$NEWMAP" period="$PAL"
 # CCTL settling late (on the 800 it passes one more decoder than S4/S5)
 run "$NEW" ras expect-pass "$NEWMAP" cctl=120
 # the Atari's clock still settling when the cart measures it
-run "$NEW" ras expect-pass "$NEWMAP" wobble=20
+run "$NEW" ras expect-pass "$NEWMAP" wobble=20 reset=por
 # ... starting late (pin S high meanwhile), and not at all: the menu is
 # served by ~250ms after the Pico's boot whatever happens (RD5 high from 0)
-run "$NEW" ras expect-pass "$NEWMAP" clockstart=150 readyby=300 rd5by=1
-run "$NEW" ras expect-pass "$NEWMAP" clockstart=2000 readyonly readyby=300 rd5by=1
+run "$NEW" ras expect-pass "$NEWMAP" clockstart=150 readyby=300 rd5by=1 reset=por
+run "$NEW" ras expect-pass "$NEWMAP" clockstart=2000 readyonly readyby=300 rd5by=1 reset=por
+# a misread command byte that would switch the cart off ($FF with nothing chosen)
+run "$NEW" ras expect-pass "$NEWMAP" badcmd
 if [ -f flashfs.img ]; then
 	echo "### the menu's first commands against a real flash file system (tests/run_tests.sh builds flashfs.img)"
-	run "$NEW" ras expect-pass "$NEWMAP" fs=flashfs.img dirtest=3:ALPHA.CAR
+	run "$NEW" ras expect-pass "$NEWMAP" fs=flashfs.img dirtest=3:ALPHA.CAR reset=por
 	run "$NEW" ras expect-pass "$NEWMAP" fs=flashfs.img dirtest=3:ALPHA.CAR cctl=120
 	run "$NEW" xl expect-pass "$NEWMAP" fs=flashfs.img dirtest=3:ALPHA.CAR
 fi

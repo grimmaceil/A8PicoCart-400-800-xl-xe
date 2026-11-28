@@ -41,6 +41,10 @@
 #include "hardware/sync.h"
 #include "hardware/structs/systick.h"
 #include "hardware/structs/bus_ctrl.h"
+#include "hardware/watchdog.h"
+#include "hardware/structs/watchdog.h"
+#include "hardware/structs/psm.h"
+#include "hardware/structs/vreg_and_chip_reset.h"
 
 #include "ff.h"
 #include "fatfs_disk.h"
@@ -840,16 +844,27 @@ void emulate_cartridge(int cartType) {
  until two in a row agree and the period is plausible, rather than falling
  back to XL/XE timing on the first odd reading.
 
- But it stops at MEASURE_DEADLINE_MS after the Pico's boot, whatever it has:
- with RD5 high from power-on (atari_cart_power_on) an 800's OS needs the menu
- ROM at its cartridge check, ~329ms after its 6502 starts, which is itself
- ~35-40ms after power-on. Then it takes the last plausible measurement, or
- XL/XE timing if there was none (no clock: nothing to serve yet anyway).
+ After a power-on it also keeps measuring until MEASURE_SETTLE_MS after the
+ Pico's boot, and uses the last steady measurement from then: the first one,
+ ~13ms after power-on, is taken while the 800's supplies are still coming up
+ (an 800 needs a quick power off/on, which keeps the Pico and its first
+ measurement, to start reliably). The first steady low time is kept for the
+ banner (eN). With RD5 high from power-on (atari_cart_power_on) an 800's OS
+ needs the menu ROM only at its cartridge check, ~329ms after its 6502
+ starts, which is itself ~35-40ms after power-on (Altirra: the bus may float
+ until then). After a reboot with the Atari already running (the cart's
+ reset button, a watchdog reboot) it doesn't wait.
+
+ It stops at MEASURE_DEADLINE_MS after the Pico's boot whatever it has, and
+ takes the last plausible measurement, or XL/XE timing if there was none (no
+ clock: nothing to serve yet anyway).
 */
 #define MEASURE_CYCLES		128		// ~72us per attempt
 #define MEASURE_TIMEOUT		200000	// polls, ~6ms at 250MHz; pin S toggles every ~0.56us
+#define MEASURE_SETTLE_MS	200		// after a power-on: measure until then
 #define MEASURE_DEADLINE_MS	250		// ms since the Pico's boot: the menu is served by then
 uint32_t measured_s_low_min, measured_s_low_max, measured_tries, measured_at_ms;
+uint32_t measured_early_low;		// the first steady measurement's low time
 bool measured_stable;				// false: stopped by MEASURE_DEADLINE_MS
 
 typedef struct { uint32_t low, period, low_min, low_max; } pin_s_timing_t;
@@ -887,10 +902,10 @@ static bool __not_in_flash_func(measure_pin_s)(pin_s_timing_t *m)
 
 static bool close_to(uint32_t a, uint32_t b, uint32_t d) { return a + d >= b && b + d >= a; }
 
-void __not_in_flash_func(measure_bus_timing)()
+void __not_in_flash_func(measure_bus_timing)(uint32_t settle_ms)
 {
 	pin_s_timing_t prev = {0}, cur = {0};
-	bool have_prev = false, stable = false;
+	bool have_prev = false, stable = false, have_early = false;
 	uint32_t irq = save_and_disable_interrupts();
 	// SysTick: 24-bit down counter on the core clock, no interrupt
 	systick_hw->csr = 0;
@@ -900,13 +915,22 @@ void __not_in_flash_func(measure_bus_timing)()
 
 	// the timer counts us since boot, with interrupts off too
 	uint32_t tries = 0;
-	while (!stable && (tries < 2 || time_us_32() < MEASURE_DEADLINE_MS * 1000u)) {
+	while (1) {
 		tries++;
-		if (!measure_pin_s(&cur)) { have_prev = false; continue; }
-		bool plausible = cur.period >= BUS_PERIOD_MIN_CYCLES && cur.period <= BUS_PERIOD_MAX_CYCLES;
-		stable = plausible && have_prev && close_to(cur.period, prev.period, 2) && close_to(cur.low, prev.low, 3);
-		prev = cur;
-		have_prev = plausible;
+		if (measure_pin_s(&cur)) {
+			bool plausible = cur.period >= BUS_PERIOD_MIN_CYCLES && cur.period <= BUS_PERIOD_MAX_CYCLES;
+			stable = plausible && have_prev && close_to(cur.period, prev.period, 2) && close_to(cur.low, prev.low, 3);
+			prev = cur;
+			have_prev = plausible;
+			if (stable && !have_early) { measured_early_low = cur.low; have_early = true; }
+		}
+		else
+			have_prev = stable = false;
+		uint32_t now = time_us_32();
+		if (stable && now >= settle_ms * 1000u)
+			break;
+		if (tries >= 2 && now >= MEASURE_DEADLINE_MS * 1000u)
+			break;
 	}
 	restore_interrupts(irq);
 
@@ -925,43 +949,60 @@ void __not_in_flash_func(measure_bus_timing)()
 }
 
 /*
- Test builds: show the bus mode and the pin S measurement on the menu's credits
- line, in the blank space before "Electrotrains 2023", e.g.
-     R25/24-31 139 a2 t5
+ Test builds: a status line on the menu's credits line, in the 22 blank
+ characters before "Electrotrains 2023". Until the first command, the bus
+ measurement, e.g.
+     R37/35-43 139 e37 t200
  R = 400/800 (RASTIME) timing, X = XL/XE (PHI2) timing; then pin S low time
- average/min-max and period, in 4ns core clock cycles; aN = measurements it
- took to get two that agree (2 = the Atari's clock was steady at once), or dN
- = none agreed by MEASURE_DEADLINE_MS (N capped at 99); tN = ms from the
- Pico's boot to the menu being served.
+ average/min-max and period, in 4ns core clock cycles; eN = the low time of
+ the first steady measurement, ~13ms after power-on (the one used before
+ MEASURE_SETTLE_MS), or dN = none steady by MEASURE_DEADLINE_MS; tN = ms from
+ the Pico's boot to the menu being served.
+ Once commands have come, the command log, which the menu shows when it draws
+ its title again (RESET), e.g.
+     R37 n12 02 02 01 04
+ n12 = commands since power-on, then the last four, the newest last.
 */
 #ifndef SHOW_BUS_TIMING_IN_MENU
 #define SHOW_BUS_TIMING_IN_MENU 1
 #endif
+
+uint32_t cmd_count;		// commands received since power-on (kept over a watchdog reboot)
+uint32_t cmd_last4;		// the last four command bytes, the newest in the low byte
 
 static uint8_t atascii_to_internal(char c)
 {
 	return (c >= 0x20 && c < 0x60) ? c - 0x20 : (c < 0x20 ? c + 0x40 : c);
 }
 
-static void show_bus_timing_in_menu(void)
+static void show_status_in_menu(void)
 {
 	static const char credit[] = "Electrotrains 2023";
+	static int at = -1;		// where the 22 blank characters start in boot_rom
 	const size_t gap = 22, len = sizeof(credit) - 1;
-	char text[23];	// up to the 22 blank characters, and the NUL
-	int n = snprintf(text, sizeof text, "%c%lu/%lu-%lu %lu %c%lu t%lu", ras_mode ? 'R' : 'X',
-		(unsigned long)measured_s_low, (unsigned long)measured_s_low_min, (unsigned long)measured_s_low_max,
-		(unsigned long)measured_s_period, measured_stable ? 'a' : 'd',
-		(unsigned long)(measured_tries < 99 ? measured_tries : 99), (unsigned long)measured_at_ms);
-	if (n > (int)sizeof(text) - 1) n = sizeof(text) - 1;
-	for (size_t i = gap; i + len <= sizeof(boot_rom); i++) {
-		size_t j = 0;
-		while (j < len && boot_rom[i + j] == atascii_to_internal(credit[j])) j++;
-		if (j == len) {
-			for (int k = 0; k < n; k++)
-				boot_rom[i - gap + k] = atascii_to_internal(text[k]);
-			return;
+	if (at < 0) {
+		for (size_t i = gap; at < 0 && i + len <= sizeof(boot_rom); i++) {
+			size_t j = 0;
+			while (j < len && boot_rom[i + j] == atascii_to_internal(credit[j])) j++;
+			if (j == len) at = i - gap;
 		}
+		if (at < 0) return;
 	}
+	char text[23];	// up to the 22 blank characters, and the NUL
+	if (cmd_count == 0)
+		snprintf(text, sizeof text, "%c%lu/%lu-%lu %lu %c%lu t%lu", ras_mode ? 'R' : 'X',
+			(unsigned long)measured_s_low, (unsigned long)measured_s_low_min, (unsigned long)measured_s_low_max,
+			(unsigned long)measured_s_period, measured_stable ? 'e' : 'd',
+			(unsigned long)(measured_stable ? measured_early_low : (measured_tries < 99 ? measured_tries : 99)),
+			(unsigned long)measured_at_ms);
+	else
+		snprintf(text, sizeof text, "%c%lu n%lu %02lX %02lX %02lX %02lX", ras_mode ? 'R' : 'X',
+			(unsigned long)measured_s_low, (unsigned long)cmd_count,
+			(unsigned long)(cmd_last4 >> 24 & 0xFF), (unsigned long)(cmd_last4 >> 16 & 0xFF),
+			(unsigned long)(cmd_last4 >> 8 & 0xFF), (unsigned long)(cmd_last4 & 0xFF));
+	size_t n = strlen(text);
+	for (size_t k = 0; k < gap; k++)
+		boot_rom[at + k] = atascii_to_internal(k < n ? text[k] : ' ');
 }
 
 /* 400/800 ATR mode (see above) */
@@ -1048,6 +1089,78 @@ void atr400_run(void)
 	}
 }
 
+/*
+ Diagnostics for the 400/800 hang after the menu's title: a firmware crash or
+ stall while it works on a command looks, from the Atari, like a lost command
+ (the menu waits for $D500 = $11 for ever). So a HardFault, or a command that
+ takes over CMD_WATCHDOG_MS, reboots the Pico through the watchdog, and the
+ rebooted firmware hands the menu an error message instead: the menu shows it
+ (READ_CUR_DIR) or lists it (GET_DIR_ENTRY). What happened survives the reboot
+ in the watchdog's scratch registers 0-3 (the SDK uses 4-7).
+*/
+#define DIAG_MAGIC			0xA8D1A000u
+#define DIAG_MAGIC_MASK		0xFFFFF000u
+#define DIAG_FAULT			1	// HardFault; scratch 1 = the faulting PC
+#define DIAG_HANG			2	// a command ran over CMD_WATCHDOG_MS
+#define CMD_WATCHDOG_MS		4000
+
+static void __no_inline_not_in_flash_func(diag_reboot)(uint32_t kind, uint32_t pc)
+{
+	watchdog_hw->scratch[0] = DIAG_MAGIC | kind;
+	watchdog_hw->scratch[1] = pc;
+	watchdog_hw->scratch[2] = cmd_count;
+	watchdog_hw->scratch[3] = cmd_last4;
+	hw_clear_bits(&watchdog_hw->ctrl, WATCHDOG_CTRL_ENABLE_BITS);
+	watchdog_hw->scratch[4] = 0;	// a normal boot, not the SDK's reboot to a PC
+	psm_hw->wdsel = PSM_WDSEL_BITS & ~(PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS);
+	watchdog_hw->ctrl = WATCHDOG_CTRL_TRIGGER_BITS;
+	while (1) ;
+}
+
+// false once a cartridge or the 400/800 ATR mode runs: a reboot would then
+// take the cartridge away from a running program (in ATR mode core 1 keeps
+// serving the bus even if core 0 faults)
+volatile bool diag_in_menu = true;
+
+void __no_inline_not_in_flash_func(hardfault_report)(const uint32_t *frame)
+{
+	if (diag_in_menu)
+		diag_reboot(DIAG_FAULT, frame[6]);	// the stacked PC
+	while (1) ;		// as the SDK's handler: this core stops
+}
+
+// replaces the SDK's (crt0.S, weak): find the exception frame, then report
+void __attribute__((naked)) isr_hardfault(void)
+{
+	__asm volatile (
+		"movs r0, #4\n"
+		"mov r1, lr\n"
+		"tst r0, r1\n"
+		"beq 1f\n"
+		"mrs r0, psp\n"
+		"b 2f\n"
+		"1: mrs r0, msp\n"
+		"2: ldr r1, =hardfault_report\n"
+		"bx r1\n"
+		".ltorg\n");
+}
+
+// a command starts: if it doesn't finish in time, the watchdog says so
+static void cmd_watch(int cmd)
+{
+	watchdog_hw->scratch[0] = DIAG_MAGIC | DIAG_HANG;
+	watchdog_hw->scratch[1] = 0;
+	watchdog_hw->scratch[2] = cmd_count;
+	watchdog_hw->scratch[3] = cmd_last4;
+	watchdog_enable(CMD_WATCHDOG_MS, true);
+}
+
+static void cmd_done(void)
+{
+	hw_clear_bits(&watchdog_hw->ctrl, WATCHDOG_CTRL_ENABLE_BITS);	// (SDK 1.5.1 has no watchdog_disable)
+	watchdog_hw->scratch[0] = 0;
+}
+
 void __not_in_flash_func(atari_cart_main)()
 {
 	// RD4/RD5 are already outputs (atari_cart_power_on): re-initialising them
@@ -1065,10 +1178,34 @@ void __not_in_flash_func(atari_cart_main)()
 	_Static_assert(sizeof(A8PicoCart_rom) == sizeof(boot_rom), "rom.h must be an 8K ROM");
 	memcpy(boot_rom, A8PicoCart_rom, sizeof(boot_rom));
 
+	// a watchdog reboot (diag_reboot, cmd_watch) with the Atari running: what
+	// went wrong, and the command log, survive in the watchdog's scratch
+	bool wd_reboot = watchdog_caused_reboot();
+	uint32_t diag = watchdog_hw->scratch[0], diag_pc = watchdog_hw->scratch[1];
+	watchdog_hw->scratch[0] = 0;
+	if (wd_reboot && (diag & DIAG_MAGIC_MASK) == DIAG_MAGIC) {
+		cmd_count = watchdog_hw->scratch[2];
+		cmd_last4 = watchdog_hw->scratch[3];
+	}
+	else
+		diag = 0;
+	// wait for the Atari's supplies to settle only after a power-on (not
+	// after the RUN pin, the cart's reset button, or a watchdog reboot)
+	bool power_on = !wd_reboot && !(vreg_and_chip_reset_hw->chip_reset & VREG_AND_CHIP_RESET_CHIP_RESET_HAD_RUN_BITS);
+
 	// XL/XE PHI2 or 400/800 RASTIME on cartridge pin S?
-	measure_bus_timing();
+	measure_bus_timing(power_on ? MEASURE_SETTLE_MS : 0);
 	if (SHOW_BUS_TIMING_IN_MENU)
-		show_bus_timing_in_menu();
+		show_status_in_menu();
+
+	if (diag) {
+		// the menu's pending command gets this as its error (read at $D502)
+		cart_d5xx[0x01] = 1;
+		if ((diag & ~DIAG_MAGIC_MASK) == DIAG_FAULT)
+			snprintf((char*)&cart_d5xx[0x02], 31, "Pico fault PC %08lX cmd %02lX", (unsigned long)diag_pc, (unsigned long)(cmd_last4 & 0xFF));
+		else
+			snprintf((char*)&cart_d5xx[0x02], 31, "Pico stalled in cmd %02lX n%lu", (unsigned long)(cmd_last4 & 0xFF), (unsigned long)cmd_count);
+	}
 
 	int cartType = 0, atrMode = 0;
 	char curPath[256] = "";
@@ -1076,7 +1213,16 @@ void __not_in_flash_func(atari_cart_main)()
 
 	bool ram_ready = false;
     while (1) {
+		cmd_done();
+		if (SHOW_BUS_TIMING_IN_MENU && cmd_count)
+			show_status_in_menu();
         int cmd = CALL_ENGINE(emulate_boot_rom, atrMode);
+
+		cmd_count++;
+		cmd_last4 = cmd_last4 << 8 | (cmd & 0xFF);
+		// formatting the flash takes minutes, and ACTIVATE_CART never comes back
+		if (cmd != CART_CMD_RESET_FLASH && cmd != CART_CMD_ACTIVATE_CART)
+			cmd_watch(cmd);
 
 		// The rest of the RAM set-up waits for the menu's first command, so
 		// the menu ROM is served as early as possible after power-on. The
@@ -1246,17 +1392,29 @@ void __not_in_flash_func(atari_cart_main)()
 		// REBOOT TO CART
 		else if (cmd == CART_CMD_ACTIVATE_CART)
 		{
-			if (cartType == CART_TYPE_ATR) {
+			if (cartType == CART_TYPE_NONE && (cmd_last4 >> 8 & 0xFF) != CART_CMD_NO_CART) {
+				// Not something the menu sends: with nothing chosen it sends
+				// NO_CART first (X=Boot). Most likely a misread command byte,
+				// and obeying it would drop RD5 and leave the menu waiting for
+				// ever, so say so instead (the menu lists or shows it)
+				cart_d5xx[0x01] = 1;
+				snprintf((char*)&cart_d5xx[0x02], 31, "Ignored cmd FF n%lu, prev %02lX", (unsigned long)cmd_count, (unsigned long)(cmd_last4 >> 8 & 0xFF));
+			}
+			else if (cartType == CART_TYPE_ATR) {
 				atrMode = 1;
 				int ret = mount_atr(path);
 				if (ret == 0)
 					memcpy(&cart_d5xx[0x02], &mountedATRs[0].atrHeader, 16);
 				cart_d5xx[0x01] = ret;
 			}
-			else if (cartType == CART_TYPE_ATR_400)
+			else if (cartType == CART_TYPE_ATR_400) {
+				diag_in_menu = false;
 				atr400_run();
-			else
+			}
+			else {
+				diag_in_menu = false;
 				emulate_cartridge(cartType);
+			}
 		}
     }
 }
