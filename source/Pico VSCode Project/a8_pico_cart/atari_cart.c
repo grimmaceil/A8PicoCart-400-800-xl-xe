@@ -21,6 +21,12 @@
  * - Adds Standard 2k cars (CAR type 57)
  * - Adds Phoenix 8k cars (CAR type 39)
  * - Adds Blizzard 4k cars (CAR type 46)
+ *
+ * A8PicoCart-400-800 fork:
+ * - Works with the stock Atari 400/800, whose cartridge pin S is RASTIME rather
+ *   than PHI2: measures pin S at start-up and, on a 400/800, times each bus
+ *   cycle from PHI2's falling edge instead (bus_timing.h, cart_engines.h).
+ *   XL/XE timing and code are unchanged.
  */
 
 #include <string.h>
@@ -28,9 +34,11 @@
 
 #include "pico/stdlib.h"
 #include "hardware/sync.h"
+#include "hardware/structs/systick.h"
 
 #include "ff.h"
 #include "fatfs_disk.h"
+#include "bus_timing.h"
 
 #define ALL_GPIO_MASK   	0x3FFFFFFF
 #define ADDR_GPIO_MASK  	0x00001FFF
@@ -53,6 +61,29 @@
 #define RD5_HIGH            gpio_put(RD5_PIN, 1)
 #define SET_DATA_MODE_OUT   gpio_set_dir_out_masked(DATA_GPIO_MASK)
 #define SET_DATA_MODE_IN    gpio_set_dir_in_masked(DATA_GPIO_MASK)
+
+/*
+ * Bus cycle framing for XL/XE (pin S = PHI2) and stock 400/800 (pin S = RASTIME).
+ * See bus_timing.h for the hardware background.
+ *
+ * The PHI2-driven emulation loops live in cart_engines.h and frame each bus
+ * cycle with
+ *   WAIT_PHI2_HIGH(pins)       start of a bus cycle: returns the sampled bus in pins
+ *   WAIT_PHI2_LOW()            end of a bus cycle (PHI2 falling)
+ *   CAPTURE_WRITE(pins, last)  end of a write cycle: last = bus while data was valid
+ * The file is compiled twice (see the two passes below): once with these as the
+ * original XL/XE loops, so that machine code is unchanged, and once as NAME_ras
+ * for the 400/800, where a cycle starts at the pin S fall (= PHI2 falling) and
+ * the bus is sampled ras_sample_delay core cycles later, just before PHI2 rises.
+ * CALL_ENGINE() picks the version for the machine measure_bus_timing() found.
+ */
+#define SYSTICK_MASK	0x00FFFFFFu
+
+bool ras_mode = false;				// set once by measure_bus_timing()
+uint32_t ras_sample_delay = 0;		// core cycles from a pin S fall to the bus sample
+uint32_t measured_s_low = 0, measured_s_period = 0;	// raw measurement, for debugging
+
+#define CALL_ENGINE(name, ...)	(ras_mode ? name##_ras(__VA_ARGS__) : name(__VA_ARGS__))
 
 #include "rom.h"
 #include "osrom.h"
@@ -549,54 +580,57 @@ cleanup:
  Results of the command are in $D501-$D5DF
 */
 
-int __not_in_flash_func(emulate_boot_rom)(int atrMode) {
-	if (atrMode) RD5_LOW; else RD5_HIGH;
-	RD4_LOW;
-    cart_d5xx[0x00] = 0x11;	// signal that we are here
-    uint32_t pins, last;
-    uint16_t addr;
-    uint8_t data;
-    while (1)
-    {
-        // wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
+/* ---- Pass 1, XL/XE: pin S is PHI2. Exactly the original loops. ---- */
+#define ENGINE(name)				name
+#define BUS_CYCLE_VARS
+#define WAIT_PHI2_HIGH(pins)		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK))
+#define WAIT_PHI2_LOW()				while (gpio_get_all() & PHI2_GPIO_MASK)
+#define CAPTURE_WRITE(pins, last)	last = pins; while ((pins = gpio_get_all()) & PHI2_GPIO_MASK) last = pins
+#include "cart_engines.h"
+#undef ENGINE
+#undef BUS_CYCLE_VARS
+#undef WAIT_PHI2_HIGH
+#undef WAIT_PHI2_LOW
+#undef CAPTURE_WRITE
 
-        if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            if (pins & RW_GPIO_MASK)
-            {   // atari is reading
-                SET_DATA_MODE_OUT;
-                addr = pins & ADDR_GPIO_MASK;
-                gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(cart_d5xx[addr&0xFF])) << 13);
-                // wait for phi2 low
-                while (gpio_get_all() & PHI2_GPIO_MASK) ;
-                SET_DATA_MODE_IN;
-            }
-            else
-            {   // atari is writing
-                addr = pins & 0xFF;
-				last = pins;
-                // read data bus on falling edge of phi2
-                while ((pins = gpio_get_all()) & PHI2_GPIO_MASK)
-                    last = pins;
-                data = (last & DATA_GPIO_MASK) >> 13;
-                cart_d5xx[addr] = data;
-                if (addr == 0xDF)	// write to $D5DF
-                    break;
-            }
-        }
-        else if (!(pins & S5_GPIO_MASK))
-        {   // normal cartridge read
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(A8PicoCart_rom[addr])) << 13);
-            // wait for phi2 low
-            while (gpio_get_all() & PHI2_GPIO_MASK) ;
-            SET_DATA_MODE_IN;
-        }
-    }
-    return data;
-}
+/* ---- Pass 2, stock 400/800: pin S is RASTIME, falling with PHI2. ---- */
+#define ENGINE(name)				name##_ras
+
+#define BUS_CYCLE_VARS \
+	const uint32_t ras_delay = ras_sample_delay; \
+	bool fell = false;		/* this cycle's PHI2 fall already seen */ \
+	uint32_t t_fall = 0;	/* SysTick at that fall */
+
+// Wait for PHI2 to fall (unless this cycle's handler already saw it), then
+// for ras_delay more core cycles, just before PHI2 rises, with the bus valid.
+#define WAIT_PHI2_HIGH(pins) do { \
+	if (!fell) { while (gpio_get_all() & PHI2_GPIO_MASK) ; t_fall = systick_hw->cvr; } \
+	fell = false; \
+	while (((t_fall - systick_hw->cvr) & SYSTICK_MASK) < ras_delay) ;	/* SysTick counts down */ \
+	pins = gpio_get_all(); \
+} while (0)
+
+// Pin S is low for only ~100ns, so if this cycle's fall was already seen
+// (by CAPTURE_WRITE) don't wait for another one.
+#define WAIT_PHI2_LOW() do { \
+	if (!fell) { while (gpio_get_all() & PHI2_GPIO_MASK) ; t_fall = systick_hw->cvr; fell = true; } \
+} while (0)
+
+// RASTIME falls ~10ns after PHI2 (one gate), so keep the bus sample from one
+// poll before the fall to stay inside the CPU's write data hold time.
+#define CAPTURE_WRITE(pins, last) do { \
+	uint32_t _p1 = pins, _p2 = pins; \
+	while ((pins = gpio_get_all()) & PHI2_GPIO_MASK) { _p2 = _p1; _p1 = pins; } \
+	t_fall = systick_hw->cvr; fell = true; \
+	last = _p2; \
+} while (0)
+
+#include "cart_engines.h"
+#undef ENGINE
+#undef BUS_CYCLE_VARS
+#undef WAIT_PHI2_HIGH
+#undef WAIT_PHI2_LOW
+#undef CAPTURE_WRITE
 
 void __not_in_flash_func(emulate_standard_8k)() {
 	// 8k
@@ -649,877 +683,96 @@ void __not_in_flash_func(emulate_standard_16k)() {
 	}
 }
 
-void __not_in_flash_func(emulate_XEGS_32k)(char switchable) {
-	// 32k
-	RD4_HIGH;
-	RD5_HIGH;
-
-    uint32_t pins, last;
-    uint16_t addr;
-    uint8_t data;
-	unsigned char *bankPtr = &cart_ram[0];
-	bool rd4_high = true, rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S4_GPIO_MASK) && rd4_high)
-		{	// s4 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr+addr))) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-		}
-		else if (!(pins & S5_GPIO_MASK) && rd5_high)
-		{	// s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)cart_ram[0x6000|addr]) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-		}
-		else if (!(pins & CCTL_RW_GPIO_MASK))
-		{	// CCTL low + write
-            last = pins;
-            // read data bus on falling edge of phi2
-            while ((pins = gpio_get_all()) & PHI2_GPIO_MASK)
-            	last = pins;
-			data = (last & DATA_GPIO_MASK) >> 13;
-			// new bank is the low 2 bits written to $D5xx
-			bankPtr = &cart_ram[0] + (8192*(data & 3));
-			if (switchable) {
-				if (data & 0x80) {
-					RD4_LOW; RD5_LOW;
-					rd4_high = rd5_high = false;
-				} else {
-					RD4_HIGH; RD5_HIGH;
-					rd4_high = rd5_high = true;
-				}
-			}
-		}
-	}
-}
-
-void __not_in_flash_func(emulate_XEGS_64k)(char switchable) {
-	// 64k
-	RD4_HIGH;
-	RD5_HIGH;
-
-    uint32_t pins, last;
-    uint16_t addr;
-    uint8_t data;
-	unsigned char *bankPtr = &cart_ram[0];
-	bool rd4_high = true, rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S4_GPIO_MASK) && rd4_high)
-		{	// s4 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr+addr))) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-		}
-		else if (!(pins & S5_GPIO_MASK) && rd5_high)
-		{	// s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)cart_ram[0xE000|addr]) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-		}
-		else if (!(pins & CCTL_RW_GPIO_MASK))
-		{	// CCTL low + write
-            last = pins;
-            // read data bus on falling edge of phi2
-            while ((pins = gpio_get_all()) & PHI2_GPIO_MASK)
-            	last = pins;
-			data = (last & DATA_GPIO_MASK) >> 13;
-			// new bank is the low 3 bits written to $D5xx
-			bankPtr = &cart_ram[0] + (8192*(data & 7));
-			if (switchable) {
-				if (data & 0x80) {
-					RD4_LOW; RD5_LOW;
-					rd4_high = rd5_high = false;
-				} else {
-					RD4_HIGH; RD5_HIGH;
-					rd4_high = rd5_high = true;
-				}
-			}
-		}
-	}
-}
-
-void __not_in_flash_func(emulate_XEGS_128k)(char switchable) {
-	// 128k
-	RD4_HIGH;
-	RD5_HIGH;
-
-    uint32_t pins, last;
-    uint16_t addr;
-    uint8_t data;
-	unsigned char *bankPtr = &cart_ram[0];
-	bool rd4_high = true, rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S4_GPIO_MASK) && rd4_high)
-		{	// s4 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr+addr))) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-		}
-		else if (!(pins & S5_GPIO_MASK) && rd5_high)
-		{	// s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)cart_ram[0x1E000|addr]) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-		}
-		else if (!(pins & CCTL_RW_GPIO_MASK))
-		{	// CCTL low + write
-            last = pins;
-            // read data bus on falling edge of phi2
-            while ((pins = gpio_get_all()) & PHI2_GPIO_MASK)
-            	last = pins;
-			data = (last & DATA_GPIO_MASK) >> 13;
-			// new bank is the low 4 bits written to $D5xx
-			bankPtr = &cart_ram[0] + (8192*(data & 0xF));
-			if (switchable) {
-				if (data & 0x80) {
-					RD4_LOW; RD5_LOW;
-					rd4_high = rd5_high = false;
-				} else {
-					RD4_HIGH; RD5_HIGH;
-					rd4_high = rd5_high = true;
-				}
-			}
-		}
-	}
-}
-
-void __not_in_flash_func(emulate_bounty_bob)() {
-	// 40k
-	RD4_HIGH;
-	RD5_HIGH;
-
-    uint32_t pins;
-    uint16_t addr;
-	unsigned char *bankPtr1 = &cart_ram[0], *bankPtr2 =  &cart_ram[0x4000];
-	while (1)
-	{
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-		
-        if (!(pins & S4_GPIO_MASK))
-		{	// s4 low
-			SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-			if (addr & 0x1000) {
-	            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr2+(addr&0xFFF)))) << 13);
-				if (addr == 0x1FF6) bankPtr2 = &cart_ram[0x4000];
-				else if (addr == 0x1FF7) bankPtr2 = &cart_ram[0x5000];
-				else if (addr == 0x1FF8) bankPtr2 = &cart_ram[0x6000];
-				else if (addr == 0x1FF9) bankPtr2 = &cart_ram[0x7000];
-			}
-			else {
-				gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr1+(addr&0xFFF)))) << 13);
-				if (addr == 0x0FF6) bankPtr1 = &cart_ram[0];
-				else if (addr == 0x0FF7) bankPtr1 = &cart_ram[0x1000];
-				else if (addr == 0x0FF8) bankPtr1 = &cart_ram[0x2000];
-				else if (addr == 0x0FF9) bankPtr1 = &cart_ram[0x3000];
-			}
-		}
-		else if (!(pins & S5_GPIO_MASK))
-		{	// s5 low
-			SET_DATA_MODE_OUT;
-			addr = pins & ADDR_GPIO_MASK;
-			gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)cart_ram[0x8000|addr]) << 13);
-		}
-		// wait for phi2 low
-		while (gpio_get_all() & PHI2_GPIO_MASK) ;
-		SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(emulate_atarimax_128k)() {
-	// 128k
-	RD4_LOW;
-	RD5_HIGH;
-
-    uint32_t bank = 0;
-    unsigned char *ramPtr;
-    uint32_t pins;
-    uint16_t addr;
-	bool rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-        // select the right SRAM base, based on the cartridge bank
-		ramPtr = &cart_ram[0] + (8192 * (bank & 0xF));
-
-        // wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(ramPtr + addr))) << 13);
-        }
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            addr = pins & ADDR_GPIO_MASK;
-            if ((addr & 0xE0) == 0) {
-				bank = addr & 0xF;
-				if (addr & 0x10)
-					{ RD5_LOW; rd5_high = false; }
-				else
-					{ RD5_HIGH; rd5_high = true; }
-            }
-        }
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(emulate_williams)() {
-	// williams 32k, 64k
-	RD4_LOW;
-	RD5_HIGH;
-
-    uint32_t bank = 0;
-    unsigned char *bankPtr;
-    uint32_t pins;
-    uint16_t addr;
-	bool rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-        // select the right SRAM base, based on the cartridge bank
-		bankPtr = &cart_ram[0] + (8192*bank);
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr + addr))) << 13);
-        }
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            addr = pins & ADDR_GPIO_MASK;
-            if ((addr & 0xF0) == 0) {
-				bank = addr & 0x07;
-				if (addr & 0x08)
-					{ RD5_LOW; rd5_high = false; }
-				else
-					{ RD5_HIGH; rd5_high = true; }
-            }
-        }
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(emulate_OSS_B)() {
-	// OSS type B
-	RD5_HIGH;
-	RD4_LOW;
-    uint32_t pins;
-    uint16_t addr;
-	uint32_t bank = 1;
-	unsigned char *bankPtr;
-	bool rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-		// select the right SRAM block, based on the cartridge bank
-		bankPtr = &cart_ram[0] + (4096*bank);
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-			if (addr & 0x1000)
-	            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)cart_ram[addr&0xFFF]) << 13);
-			else
-	            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr+addr))) << 13);
-		}
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            addr = pins & ADDR_GPIO_MASK;
-			int a0 = addr & 1, a3 = addr & 8;
-			if (a3 && !a0) { RD5_LOW; rd5_high = false; }
-			else {
-				RD5_HIGH;
-				rd5_high = true;
-				if (!a3 && !a0) bank = 1;
-				else if (!a3 && a0) bank = 3;
-				else if (a3 && a0) bank = 2;
-			}
-		}
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(emulate_OSS_A)(char is034M) {
-	// OSS type A (034M, 043M)
-	RD5_HIGH;
-	RD4_LOW;
-    uint32_t pins;
-    uint16_t addr;
-	uint32_t bank = 0;
-	unsigned char *bankPtr;
-	bool rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-		// select the right SRAM block, based on the cartridge bank
-		bankPtr = &cart_ram[0] + (4096*bank);
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-			if (addr & 0x1000)
-	            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)cart_ram[addr|0x2000]) << 13);	// 4k bank #3 always mapped to $Bxxx
-			else
-	            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr+addr))) << 13);
-		}
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            addr = pins & 0xF;
-			if (addr & 0x8) { RD5_LOW; rd5_high = false; }
-			else {
-				RD5_HIGH; rd5_high = true;
-				if (addr == 0x0) bank = 0;
-				if (addr == 0x3 || addr == 0x7) bank = is034M ? 1 : 2;
-				if (addr == 0x4) bank = is034M ? 2 : 1;
-			}
-		}
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(emulate_megacart)(int size) {
-	// 16k - 128k
-	RD4_HIGH;
-	RD5_HIGH;
-
-    uint32_t pins, last;
-    uint16_t addr;
-    uint8_t data;
-	uint32_t bank_mask = 0x00;
-	if (size == 32) bank_mask = 0x1;
-	else if (size == 64) bank_mask = 0x3;
-	else if (size == 128) bank_mask = 0x7;
-
-	bool rd4_high = true, rd5_high = true;	// 400/800 MMU
-
-	unsigned char *ramPtr = &cart_ram[0];
-	while (1)
-	{
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S4_GPIO_MASK) && rd4_high)
-		{	// s4 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(ramPtr+addr))) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-		}
-        else if (!(pins & S5_GPIO_MASK) && rd5_high)
-		{	// s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(ramPtr+(addr|0x2000)))) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-		}
-		else if (!(pins & CCTL_RW_GPIO_MASK))
-		{	// CCTL low + write
-            last = pins;
-            // read data bus on falling edge of phi2
-            while ((pins = gpio_get_all()) & PHI2_GPIO_MASK)
-            	last = pins;
-			data = (last & DATA_GPIO_MASK) >> 13;
-			// new bank is the low n bits written to $D5xx
-			int bank = data & bank_mask;
-			ramPtr = &cart_ram[0] + 16384 * (bank&0x7);
-			if (data & 0x80) {
-				RD4_LOW; RD5_LOW;
-				rd4_high = rd5_high = false;
-			} else {
-				RD4_HIGH; RD5_HIGH;
-				rd4_high = rd5_high = true;
-			}
-		}
-	}
-}
-
-void __not_in_flash_func(emulate_SIC)() {
-	// 128k
-	RD5_HIGH;
-	RD4_LOW;
-
-    uint32_t pins, last;
-    uint16_t addr;
-	uint8_t SIC_byte = 0;
-	unsigned char *ramPtr = &cart_ram[0];
-	bool rd4_high = false, rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-        // wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S4_GPIO_MASK) && rd4_high)
-        {   // s4 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(ramPtr + addr))) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-        }
-        else if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(ramPtr + (addr|0x2000)))) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-        }
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            addr = pins & ADDR_GPIO_MASK;
-			if ((addr & 0xE0) == 0)
-			{
-				if (pins & RW_GPIO_MASK)
-				{   // read from $D5xx
-		            SET_DATA_MODE_OUT;
-					gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)SIC_byte) << 13);
-					// wait for phi2 low
-					while (gpio_get_all() & PHI2_GPIO_MASK) ;
-					SET_DATA_MODE_IN;
-				}
-				else
-				{	// write to $D5xx
-					last = pins;
-					// read data bus on falling edge of phi2
-					while ((pins = gpio_get_all()) & PHI2_GPIO_MASK)
-						last = pins;
-					SIC_byte = (last & DATA_GPIO_MASK) >> 13;
-					// switch bank
-					ramPtr = &cart_ram[0] + 16384 * (SIC_byte&0x7);
-					if (SIC_byte & 0x40) { RD5_LOW; rd5_high = false; } else { RD5_HIGH; rd5_high = true; }
-					if (SIC_byte & 0x20) { RD4_HIGH; rd4_high = true; } else { RD4_LOW; rd4_high = false; }
-				}
-			}
-		}
-	}
-}
-
-void __not_in_flash_func(emulate_SDX)(int size) {
-	// 64k/128k
-	RD5_HIGH;
-	RD4_LOW;
-
-	unsigned char *ramPtr = &cart_ram[0];
-    uint32_t pins;
-    uint16_t addr;
-	bool rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-        // wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(ramPtr + addr))) << 13);
-        }
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            addr = pins & ADDR_GPIO_MASK;
-			if ((addr & 0xF0) == 0xE0) {
-				// 64k & 128k versions
-				if (size == 64) ramPtr = &cart_ram[0]; else ramPtr = &cart_ram[65536];
-				ramPtr += ((~addr) & 0x7) * 8192;
-				if (addr & 0x8)
-					{ RD5_LOW; rd5_high = false; }
-				else
-					{ RD5_HIGH; rd5_high = true; }
-			}
-			if (size == 128 && (addr & 0xF0) == 0xF0) {
-				// 128k version only
-				ramPtr = &cart_ram[0] + ((~addr) & 0x7) * 8192;
-				if (addr & 0x8)
-					{ RD5_LOW; rd5_high = false; }
-				else
-					{ RD5_HIGH; rd5_high = true; }
-			}
-		}
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(emulate_diamond_express)(uint8_t cctlAddr) {
-	// 64k
-	RD5_HIGH;
-	RD4_LOW;
-
-	unsigned char *ramPtr = &cart_ram[0];
-    uint32_t pins;
-    uint16_t addr;
-	bool rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-        // wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(ramPtr + addr))) << 13);
-        }
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            addr = pins & ADDR_GPIO_MASK;
-			if ((addr & 0xF0) == cctlAddr) {
-				ramPtr = &cart_ram[0] + ((~addr) & 0x7) * 8192;
-				if (addr & 0x8)
-					{ RD5_LOW; rd5_high = false; }
-				else
-					{ RD5_HIGH;  rd5_high = true; }
-			}
-		}
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(emulate_blizzard)() {
-	//16k
-	RD4_HIGH;
-	RD5_HIGH;
-    uint32_t pins;
-    uint16_t addr;
-	bool rd4_high = true, rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-        // wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S4_GPIO_MASK) && rd4_high)
-        {   // s4 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)cart_ram[addr]) << 13);
-		}
-        else if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)cart_ram[0x2000|addr]) << 13);
-        }
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-			RD4_LOW; RD5_LOW;
-			rd4_high = rd5_high = false;
-		}
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(emulate_turbosoft)(int size) {
-	// 64k/128k
-	RD4_LOW;
-	RD5_HIGH;
-
-    uint32_t bank = 0;
-    unsigned char *bankPtr;
-    uint32_t pins;
-    uint16_t addr;
-	bool rd5_high = true;	// 400/800 MMU
-
-	uint32_t bank_mask = 0x00;
-	if (size == 64) bank_mask = 0x7;
-	else if (size == 128) bank_mask = 0xF;
-
-	while (1)
-	{
-        // select the right SRAM base, based on the cartridge bank
-		bankPtr = &cart_ram[0] + (8192*bank);
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr + addr))) << 13);
-        }
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            addr = pins & ADDR_GPIO_MASK;
-			bank = addr & bank_mask;
-			if (addr & 0x10)
-				{ RD5_LOW; rd5_high = false; }
-			else
-				{ RD5_HIGH; rd5_high = true; }
-        }
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(emulate_atrax)() {
-	// 128k
-	RD4_LOW;
-	RD5_HIGH;
-
-    uint32_t bank = 0;
-    unsigned char *bankPtr;
-    uint32_t pins, last;
-    uint16_t addr;
-    uint8_t data;
-	bool rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-        // select the right SRAM base, based on the cartridge bank
-		bankPtr = &cart_ram[0] + (8192*bank);
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr + addr))) << 13);
-			// wait for phi2 low
-			while (gpio_get_all() & PHI2_GPIO_MASK) ;
-			SET_DATA_MODE_IN;
-        }
-		else if (!(pins & CCTL_RW_GPIO_MASK))
-		{	// CCTL low + write
-            last = pins;
-            // read data bus on falling edge of phi2
-            while ((pins = gpio_get_all()) & PHI2_GPIO_MASK)
-            	last = pins;
-			data = (last & DATA_GPIO_MASK) >> 13;
-			// new bank is the low 4 bits written to $D5xx
-			bank = data & 0xF;
-			if (data & 0x80)
-				{ RD5_LOW; rd5_high = false; }
-			else
-				{ RD5_HIGH; rd5_high = true; }
-        }
-	}
-}
-
-void __not_in_flash_func(emulate_microcalc)() {
-	// 32k
-	RD4_LOW;
-	RD5_HIGH;
-
-    uint32_t bank = 0;
-    unsigned char *bankPtr;
-    uint32_t pins;
-    uint16_t addr;
-	bool rd5_high = true;	// 400/800 MMU
-
-	while (1)
-	{
-        // select the right SRAM base, based on the cartridge bank
-		bankPtr = &cart_ram[0] + (8192*bank);
-		// wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(*(bankPtr + addr))) << 13);
-        }
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-			bank = (bank + 1) % 5;
-			if (bank == 4)	// disable
-				{ RD5_LOW; rd5_high = false; }
-			else
-				{ RD5_HIGH; rd5_high = true; }
-        }
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(emulate_phoenix_8k)() {
-    // 8k
-    RD4_LOW;
-    RD5_HIGH;
-
-    uint32_t pins;
-    uint16_t addr;
-    bool rd5_high = true;	// 400/800 MMU
-
-    while (1)
-    {
-        // wait for phi2 high
-        while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & S5_GPIO_MASK) && rd5_high)
-        {   // s5 low
-            SET_DATA_MODE_OUT;
-            addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)cart_ram[addr]) << 13);
-        }
-        else if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            RD5_LOW;
-            rd5_high = false;
-        }
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
-void __not_in_flash_func(feed_XEX_loader)(void) {
-	RD4_LOW;
-	RD5_LOW;
-
-    uint32_t pins, last;
-    uint16_t addr;
-    uint8_t data;
-	
-	uint32_t bank = 0;
-	unsigned char *ramPtr = &cart_ram[0];
-	while (1)
-	{
-        // wait for phi2 high
-		while (!((pins = gpio_get_all()) & PHI2_GPIO_MASK)) ;
-
-        if (!(pins & CCTL_GPIO_MASK))
-        {   // CCTL low
-            if (pins & RW_GPIO_MASK)
-            {   // atari is reading
-                SET_DATA_MODE_OUT;
-                addr = pins & ADDR_GPIO_MASK;
-                gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(ramPtr[addr&0xFF])) << 13);
-            }
-			else
-            {   // atari is writing
-                addr = pins & 0xFF;
-                last = pins;
-                // read data bus on falling edge of phi2
-                while ((pins = gpio_get_all()) & PHI2_GPIO_MASK)
-                    last = pins;
-				data = (last & DATA_GPIO_MASK) >> 13;
-				if (addr == 0)
-					bank = (bank&0xFF00) | data;
-				else if (addr == 1)
-					bank = (bank&0x00FF) | ((data<<8) & 0xFF00);
-				ramPtr = &cart_ram[0] + 256 * (bank & 0x01FF);
-			}
-		}
-        // wait for phi2 low
-        while (gpio_get_all() & PHI2_GPIO_MASK) ;
-        SET_DATA_MODE_IN;
-	}
-}
-
 void emulate_cartridge(int cartType) {
 	if (cartType == CART_TYPE_8K) emulate_standard_8k();
 	else if (cartType == CART_TYPE_16K) emulate_standard_16k();
-	else if (cartType == CART_TYPE_XEGS_32K) emulate_XEGS_32k(0);
-	else if (cartType == CART_TYPE_XEGS_64K) emulate_XEGS_64k(0);
-	else if (cartType == CART_TYPE_XEGS_128K) emulate_XEGS_128k(0);
-	else if (cartType == CART_TYPE_SW_XEGS_32K) emulate_XEGS_32k(1);
-	else if (cartType == CART_TYPE_SW_XEGS_64K) emulate_XEGS_64k(1);
-	else if (cartType == CART_TYPE_SW_XEGS_128K) emulate_XEGS_128k(1);
-	else if (cartType == CART_TYPE_BOUNTY_BOB) emulate_bounty_bob();
-	else if (cartType == CART_TYPE_ATARIMAX_1MBIT) emulate_atarimax_128k();
-	else if (cartType == CART_TYPE_WILLIAMS_64K) emulate_williams();
-	else if (cartType == CART_TYPE_OSS_16K_TYPE_B) emulate_OSS_B();
-	else if (cartType == CART_TYPE_OSS_8K) emulate_OSS_B();
-	else if (cartType == CART_TYPE_OSS_16K_034M) emulate_OSS_A(1);
-	else if (cartType == CART_TYPE_OSS_16K_043M) emulate_OSS_A(0);
-	else if (cartType == CART_TYPE_MEGACART_16K) emulate_megacart(16);
-	else if (cartType == CART_TYPE_MEGACART_32K) emulate_megacart(32);
-	else if (cartType == CART_TYPE_MEGACART_64K) emulate_megacart(64);
-	else if (cartType == CART_TYPE_MEGACART_128K) emulate_megacart(128);
-	else if (cartType == CART_TYPE_SIC_128K) emulate_SIC();
-	else if (cartType == CART_TYPE_SDX_64K) emulate_SDX(64);
-	else if (cartType == CART_TYPE_SDX_128K) emulate_SDX(128);
-	else if (cartType == CART_TYPE_DIAMOND_64K) emulate_diamond_express(0xD0);
-	else if (cartType == CART_TYPE_EXPRESS_64K) emulate_diamond_express(0x70);
-	else if (cartType == CART_TYPE_BLIZZARD_16K) emulate_blizzard();
+	else if (cartType == CART_TYPE_XEGS_32K) CALL_ENGINE(emulate_XEGS_32k, 0);
+	else if (cartType == CART_TYPE_XEGS_64K) CALL_ENGINE(emulate_XEGS_64k, 0);
+	else if (cartType == CART_TYPE_XEGS_128K) CALL_ENGINE(emulate_XEGS_128k, 0);
+	else if (cartType == CART_TYPE_SW_XEGS_32K) CALL_ENGINE(emulate_XEGS_32k, 1);
+	else if (cartType == CART_TYPE_SW_XEGS_64K) CALL_ENGINE(emulate_XEGS_64k, 1);
+	else if (cartType == CART_TYPE_SW_XEGS_128K) CALL_ENGINE(emulate_XEGS_128k, 1);
+	else if (cartType == CART_TYPE_BOUNTY_BOB) CALL_ENGINE(emulate_bounty_bob);
+	else if (cartType == CART_TYPE_ATARIMAX_1MBIT) CALL_ENGINE(emulate_atarimax_128k);
+	else if (cartType == CART_TYPE_WILLIAMS_64K) CALL_ENGINE(emulate_williams);
+	else if (cartType == CART_TYPE_OSS_16K_TYPE_B) CALL_ENGINE(emulate_OSS_B);
+	else if (cartType == CART_TYPE_OSS_8K) CALL_ENGINE(emulate_OSS_B);
+	else if (cartType == CART_TYPE_OSS_16K_034M) CALL_ENGINE(emulate_OSS_A, 1);
+	else if (cartType == CART_TYPE_OSS_16K_043M) CALL_ENGINE(emulate_OSS_A, 0);
+	else if (cartType == CART_TYPE_MEGACART_16K) CALL_ENGINE(emulate_megacart, 16);
+	else if (cartType == CART_TYPE_MEGACART_32K) CALL_ENGINE(emulate_megacart, 32);
+	else if (cartType == CART_TYPE_MEGACART_64K) CALL_ENGINE(emulate_megacart, 64);
+	else if (cartType == CART_TYPE_MEGACART_128K) CALL_ENGINE(emulate_megacart, 128);
+	else if (cartType == CART_TYPE_SIC_128K) CALL_ENGINE(emulate_SIC);
+	else if (cartType == CART_TYPE_SDX_64K) CALL_ENGINE(emulate_SDX, 64);
+	else if (cartType == CART_TYPE_SDX_128K) CALL_ENGINE(emulate_SDX, 128);
+	else if (cartType == CART_TYPE_DIAMOND_64K) CALL_ENGINE(emulate_diamond_express, 0xD0);
+	else if (cartType == CART_TYPE_EXPRESS_64K) CALL_ENGINE(emulate_diamond_express, 0x70);
+	else if (cartType == CART_TYPE_BLIZZARD_16K) CALL_ENGINE(emulate_blizzard);
 	else if (cartType == CART_TYPE_4K) emulate_standard_8k();	// patch in load_file()
-	else if (cartType == CART_TYPE_TURBOSOFT_64K) emulate_turbosoft(64);
-	else if (cartType == CART_TYPE_TURBOSOFT_128K) emulate_turbosoft(128);
-	else if (cartType == CART_TYPE_ATRAX_128K) emulate_atrax();
-	else if (cartType == CART_TYPE_MICROCALC) emulate_microcalc();
+	else if (cartType == CART_TYPE_TURBOSOFT_64K) CALL_ENGINE(emulate_turbosoft, 64);
+	else if (cartType == CART_TYPE_TURBOSOFT_128K) CALL_ENGINE(emulate_turbosoft, 128);
+	else if (cartType == CART_TYPE_ATRAX_128K) CALL_ENGINE(emulate_atrax);
+	else if (cartType == CART_TYPE_MICROCALC) CALL_ENGINE(emulate_microcalc);
 	else if (cartType == CART_TYPE_2K) emulate_standard_8k();
-	else if (cartType == CART_TYPE_PHOENIX_8K) emulate_phoenix_8k();
-	else if (cartType == CART_TYPE_BLIZZARD_4K) emulate_phoenix_8k();
-	else if (cartType == CART_TYPE_XEX) feed_XEX_loader();
+	else if (cartType == CART_TYPE_PHOENIX_8K) CALL_ENGINE(emulate_phoenix_8k);
+	else if (cartType == CART_TYPE_BLIZZARD_4K) CALL_ENGINE(emulate_phoenix_8k);
+	else if (cartType == CART_TYPE_XEX) CALL_ENGINE(feed_XEX_loader);
 	else
 	{	// no cartridge (cartType = 0)
 		RD4_LOW;
 		RD5_LOW;
 		while (1) ;
 	}
+}
+
+/*
+ Measure pin S (PHI2 on XL/XE, RASTIME on a stock 400/800): average low time
+ and period over 64 bus cycles, in core clock cycles, timed with SysTick.
+ Leaves ras_mode false (the original XL/XE timing) if pin S isn't toggling.
+*/
+#define MEASURE_CYCLES	64
+#define MEASURE_TIMEOUT	2000000		// polls, ~25ms at 250MHz
+
+static bool __not_in_flash_func(wait_pin_s)(bool level, uint32_t *t)
+{
+	for (uint32_t i = 0; i < MEASURE_TIMEOUT; i++) {
+		if (((gpio_get_all() & PHI2_GPIO_MASK) != 0) == level) {
+			*t = systick_hw->cvr;
+			return true;
+		}
+	}
+	return false;
+}
+
+void __not_in_flash_func(measure_bus_timing)()
+{
+	uint32_t t_rise, t_fall, t_prev_fall, low = 0, period = 0;
+	uint32_t irq = save_and_disable_interrupts();
+	// SysTick: 24-bit down counter on the core clock, no interrupt
+	systick_hw->csr = 0;
+	systick_hw->rvr = SYSTICK_MASK;
+	systick_hw->cvr = 0;
+	systick_hw->csr = 0x5;	// ENABLE | CLKSOURCE=processor
+
+	bool ok = wait_pin_s(true, &t_rise) && wait_pin_s(false, &t_prev_fall);
+	for (int i = 0; ok && i < MEASURE_CYCLES; i++) {
+		ok = wait_pin_s(true, &t_rise) && wait_pin_s(false, &t_fall);
+		if (ok) {
+			low += (t_prev_fall - t_rise) & SYSTICK_MASK;
+			period += (t_prev_fall - t_fall) & SYSTICK_MASK;
+			t_prev_fall = t_fall;
+		}
+	}
+	restore_interrupts(irq);
+
+	if (ok) {
+		measured_s_low = low / MEASURE_CYCLES;
+		measured_s_period = period / MEASURE_CYCLES;
+	}
+	bus_timing_t t = bus_timing_classify(measured_s_low, measured_s_period);
+	ras_mode = t.ras_mode;
+	ras_sample_delay = t.sample_delay;
 }
 
 void __not_in_flash_func(atari_cart_main)()
@@ -1534,12 +787,15 @@ void __not_in_flash_func(atari_cart_main)()
 	// I guess we might as well have it on all the time.
 	set_sys_clock_khz(250000, true);
 
+	// XL/XE PHI2 or 400/800 RASTIME on cartridge pin S?
+	measure_bus_timing();
+
 	int cartType = 0, atrMode = 0;
 	char curPath[256] = "";
 	char path[256];
 
     while (1) {
-        int cmd = emulate_boot_rom(atrMode);
+        int cmd = CALL_ENGINE(emulate_boot_rom, atrMode);
 
         // OPEN ITEM n
         if (cmd == CART_CMD_OPEN_ITEM) 
