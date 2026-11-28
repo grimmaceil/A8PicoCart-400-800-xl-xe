@@ -45,7 +45,7 @@ the firmware sizes disks from the file, so that's harmless).
 | 28 | 28 Maniac Miner.atr | Maniac Miner (1983)(Gentry)[k-file].atr | 298 (header: 596) | c79bdfad |
 | 29 | 29 Zombies.atr | Zombies (1983)(Bram)[k-file].atr | 279 (header: 558) | a81666ef |
 
-## Hardware results (to fill in)
+## How the hardware was tested
 
 Firmware `f81d94d` or later. For each disk, on the 800 and on the 800XL.
 On the 800XL hold OPTION while the menu restarts into the ATR, **except for
@@ -61,51 +61,86 @@ what happens.
   or back to the menu.
 - **Whether RESET brings it back.**
 
-| # | 800 | 800XL |
-|---|---|---|
-| 01 | | |
-| 02 | | |
-| 03 | | |
-| 04 | | |
-| 05 | | |
-| 06 | | |
-| 07 | | |
-| 08 | | |
-| 09 | | |
-| 10 | | |
-| 11 | | |
-| 12 | | |
-| 13 | | |
-| 14 | | |
-| 15 | | |
-| 16 | | |
-| 17 | | |
-| 18 | | |
-| 19 | | |
-| 20 | | |
-| 21 | | |
-| 22 | | |
-| 23 | | |
-| 24 | | |
-| 25 | | |
-| 26 | | |
-| 27 | | |
-| 28 | | |
-| 29 | | |
+Results below.
 
-## In Altirra
+## Results
 
-`tests/altirra/survey.py` boots each disk through the cartridge model's trap
-and from a plain drive (no cartridge), for the same 45 seconds on an
-emulated 800 (OS rev. B NTSC, 48K), and compares the screenshots. Altirra
-checks the 6502 and OS side only (not the cartridge's real bus timing), and
-nobody presses START, so later loads aren't reached.
+Hardware: the user's 800 and 800XL with `f81d94d`, 2026-11-28, in the
+user's words (lightly edited). Altirra: `tests/altirra/survey.py`, 45 s on
+an emulated 800 (OS-B NTSC, 48K) through the trap and from a plain drive,
+nobody pressing START (so later loads aren't reached); "same" means both
+runs ended in the same state.
 
-A first pass (25 s, through the trap only) counted only whether each disk
-command succeeded. That was too weak: the user saw disks crash later in
-Altirra that it had passed. Results of the stricter pass:
+| # | 800 | 800XL | Altirra (800) |
+|---|---|---|---|
+| 01 Ali Baba | endless load noises, "PLEASE WAIT" | "Please remove cartridge" | trap: stuck at PLEASE WAIT, 47 commands past the trap (it replaces VIMIRQ); plain: title |
+| 02 Alice 1 | blue screen and cursor | load noises fade, screen stays blue | needs BASIC: trap jumps into zero page; plain run switched to an XL |
+| 03 Alice 2 | disk two of two | disk two | BOOT ERROR both ways (a data disk) |
+| 04 Arcanoid II v1 | "K", then black with "#033" | scrambled, ends black with "#999" | trap: KIL at $076F after 44 s; plain: black with "#033", still running at 60 s |
+| 05 Arcanoid II v2 | loads and plays | works, a little sprite corruption | same (title) |
+| 06 Archon v1 | "K", loads and plays | stops at the first logo, "ECA" | same (demo) |
+| 07 Archon v2 | "K", decompresses, freezes black | two decompression stages, then BASIC "READY" | same (black, running) |
+| 08 Archon II v1 | loads and plays | stops at the first logo, "ECA" | same (title) |
+| 09 Archon II v2 | loads and plays | loads; START: scrambled, freezes | same (title) |
+| 10 Arkanoid v1 | loads and plays | loads and works (one-part load) | same (menu) |
+| 11 Arkanoid v2 | loads and plays | same as 10 | same |
+| 12 Arkanoid v3 | loads and plays | same as 10 | same |
+| 13 Arkanoid v4 | loads and plays | same as 10 | same |
+| 14 Arkanoid v5 | loads and plays | scrambled screen; FIRE tries to load the next part and fails (*) | same |
+| 15 Last V8 | loads and works | (*) "loads and plays", or a quick blue screen with a cursor | same (title) |
+| 16 Lemmings | works part way, then locks on a green screen | (*) "seems to work" | same (cyan screen) |
+| 17 Mad Marbles | a couple of load noises, black, halt | title; START tries to load, nothing loads | **crashes from the plain drive too** (KIL; ED image) |
+| 18 Mario Bros v1 | loads and works | loads, scrambles, crashes | same (title) |
+| 19 Mario Bros v2 | loads and plays | quick load noises, black, halt | same |
+| 20 Mario Bros v3 | loads and plays | short load, scrambles, blue with cursor | same |
+| 21 Mr. Robot | loads (two stages) and plays | "BOOT ERROR" repeating | same (title) |
+| 22 Zaxxon's Station | starts to load, "Turbo-BASIC" | seems to work fine | same (Turbo-BASIC XL banner: an XL/XE program) |
+| 23 Zaxxon | loads and plays (multi-part) | first logo, pause, black, blue "READY" | same (in game) |
+| 24 Air Raid 2000 | "BASIC": blue screen and cursor | blue screen and cursor | needs BASIC |
+| 25 Airwolf | loads (multi-stage) and plays | "ERROR- 12 AT LINE 0" | same (title) |
+| 26 Amazing Maze | loads and plays | BASIC "READY" | same (title) |
+| 27 Elite | loads and seems to work | loads multiple stages fine | same (title) |
+| 28 Maniac Miner | loads and plays | blue screen, "K" | same (title) |
+| 29 Zombies | starts to load, black, hangs | "ERROR- 12 AT LINE 0" | **crashes from the plain drive too** (KIL) |
 
-(results go here)
+(*) The 800XL report has two entries numbered 14 and one numbered "67";
+they are read here as 14, 15, 16 in order. To confirm.
+
+RESET: "reset the cart, then RESET" gets back to the menu almost every time
+on the 800XL and about 1 in 3 on the 800.
+
+### What it says
+
+**The 800: 21 of 29 play.** Every failure but two has a reason that isn't
+the cartridge:
+- #02/#03 and #24 need BASIC (a cartridge on the 800); #22 is a
+  Turbo-BASIC XL program (needs an XL).
+- #17 and #29 crash from a plain drive in Altirra too: the images or the
+  games, at least on a 48K 800.
+- #04 shows "#033", exactly what the plain drive shows in Altirra; #07
+  stays black both ways in Altirra. Probably the images (their other
+  versions, #05 and #06, work).
+- **Still the cart's:** #01 Ali Baba (it replaces VIMIRQ: next step, hook
+  VSEROR too) and #16 Lemmings (locks part way, on a green screen; Altirra
+  never got that far without input).
+
+**The 800XL does far worse, and the pattern points at BASIC being on.**
+"READY" (#07, #23, #26), "ERROR- 12 AT LINE 0" (#25, #29), "K" on a blue
+screen (#28) and "Please remove cartridge" (#01: with BASIC on, RAMTOP is
+$A0 and games take that for a cartridge) are what a boot disk does when
+BASIC occupies $A000-$BFFF. Holding OPTION is what turns BASIC off (the
+Altirra harness has to do the same for its XL test). Question for the user:
+was OPTION held while the menu restarted into each ATR? Either way, the
+cart could do it itself (next steps). #21 "BOOT ERROR" repeating looks
+different: as if no drive answered, that is, the trap wasn't installed.
+
+## In Altirra: how to read it
+
+The trap and the plain drive end in the same state for 23 disks; Altirra
+can't show the cart's real bus timing, and without input later loads aren't
+reached, so "same" isn't "works". The first pass (25 s, through the trap
+only, success = every disk command answered) was too weak: the user saw
+games crash later.
 
 ## Why a disk can fail, and what can be done
 

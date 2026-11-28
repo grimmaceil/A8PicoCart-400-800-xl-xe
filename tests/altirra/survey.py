@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
 """ATR survey: each disk through the cartridge's SIO trap (the Altirra model,
 a8pc400.atdevice.in) and from a plain drive with no cartridge (Altirra's SIO
-accelerated, so it loads about as fast as the trap), for the same
-time on an emulated 800 (OS rev. B NTSC, 48K), with a screenshot of each.
+accelerated, so it loads about as fast as the trap), for the same time on an
+emulated 800 (OS rev. B NTSC, 48K), with a screenshot of each.
 
-A disk that ends up somewhere else through the trap than from the plain
-drive (crashed, stuck, or a different screen) is worth a closer look: in
-Altirra it fails the same way every time. "D1: cmds" counts the disk
-commands the trap served; "past the trap" counts D1: commands that went to
-the real SIO bus instead (the program replaced VIMIRQ, or uses its own SIO
-code). "end PCs" are where the 6502 was in the last frames of the trap run.
+Both runs have Altirra's debugger on, so a jam (KIL) or a BRK stops the CPU
+and shows as "stopped". A disk that ends up somewhere else through the trap
+than from the plain drive (stopped, stuck, or a different screen) is worth a
+closer look: in Altirra it fails the same way every time. One that stops in
+both is the image or the game. Columns: the trap run's end ("frames" = ran
+to the end; "timeout" = the CPU stopped, or the frame interrupt was off for
+good), the D1: commands the trap served, those that went past it to the real
+SIO bus (the program replaced VIMIRQ, or has its own SIO code), where the
+6502 was in the last frames, and the plain run's state.
 
   python tests/altirra/survey.py --atrs DIR [--rom build/rom/A8PicoCart.rom]
       [--osdir tests/altirra/roms] [--out DIR] [--secs 45] [--first N --last N]
 
 Files are taken in name order; names starting with a number (01 ..., 02 ...)
-can be picked with --first/--last. At the end shotdiff.ps1 scores how far
-each trap screenshot is from the plain-drive one. No interaction: games that
-wait for START stay at their title in both runs. Environment: ALTIRRA.
+can be picked with --first/--last. At the end shotsheet.ps1 puts each pair
+of screenshots side by side, 8 disks per sheet. No interaction: games that
+wait for START stay at their title, so later loads aren't reached. For a
+disk that needs BASIC, Altirra switches the plain run to an XL with BASIC
+(flagged below); on an 800 such a disk can't run with this cart anyway.
+Environment: ALTIRRA.
 """
 import argparse
 import glob
@@ -43,10 +49,8 @@ def window_title(pid):
 
 def plain_run(atr, osrom, secs, shot):
     """Boot atr on an 800 with an ordinary drive (no cartridge) for secs
-    seconds of wall clock, then screenshot it. Returns the machine Altirra
-    really ran (its title bar): for disks that need BASIC (#02 Alice in
-    Wonderland 1, #24 Air Raid 2000) Altirra overrides the command line and
-    runs an XL with built-in BASIC (320K), so that control isn't an 800."""
+    seconds of wall clock, then screenshot it. Returns Altirra's title after
+    the name: '[running]: 800 OS-B NTSC / 48K', or '[stopped]: ...'."""
     d = tempfile.mkdtemp(prefix='a8pc-plain-')
     try:
         oscopy, disk = os.path.join(d, 'os.rom'), os.path.join(d, 'disk.atr')
@@ -61,7 +65,8 @@ def plain_run(atr, osrom, secs, shot):
             f.write('[User\\Software\\virtualdub.org\\Altirra\\Profiles\\00000000]\n"Pause when inactive" = 0\n')
         q = lambda s: '"%s"' % s
         line = ' '.join([q(run_altirra.ALTIRRA), '/portablealt:' + q(ini), '/hardware:800',
-                         '/kernelref:a8pcplainos', '/memsize:48K', '/nobasic', '/siopatch', '/ntsc', q(disk)])
+                         '/kernelref:a8pcplainos', '/memsize:48K', '/nobasic', '/siopatch', '/ntsc',
+                         '/debug', '/debugcmd:"g"', q(disk)])
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = 7	# SW_SHOWMINNOACTIVE
@@ -71,7 +76,7 @@ def plain_run(atr, osrom, secs, shot):
         run_altirra.powershell('altirra_shot.ps1', '-ProcessId', str(p.pid), '-Out', shot)
         p.kill()
         p.wait()
-        return title.split(': ', 1)[-1]
+        return title.replace('Altirra/x64 4.40 ', '')
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -93,7 +98,8 @@ def main():
     nmi = (lambda d: d[-6] | d[-5] << 8)(open(osrom, 'rb').read())
     out = a.out or tempfile.mkdtemp(prefix='a8pc-survey-')
     os.makedirs(out, exist_ok=True)
-    for atr in sorted(glob.glob(os.path.join(a.atrs, '*.atr')) + glob.glob(os.path.join(a.atrs, '*.ATR'))):
+    atrs = {os.path.normcase(p): p for p in glob.glob(os.path.join(a.atrs, '*.atr')) + glob.glob(os.path.join(a.atrs, '*.ATR'))}
+    for atr in sorted(atrs.values()):	# (Windows globs ignore case: one entry per file)
         name = os.path.basename(atr)[:-4]
         m = re.match(r'(\d+)', name)
         if m and not a.first <= int(m.group(1)) <= a.last:
@@ -106,11 +112,13 @@ def main():
         r = run_altirra.run(a.rom, osrom, 'osb', atr, frames=frames, timeout=a.secs * 4, keep=d,
                             shot=os.path.join(out, tag + '_trap.png'), extra_cmds=extra)
         pcs = re.findall(r'\(\$0100([0-9A-F]{4})\)', r['log'] or '')	# Altirra prints ($0100EAFB)
-        machine = plain_run(atr, osrom, a.secs, os.path.join(out, tag + '_plain.png'))
-        bad = '' if machine.startswith('800 OS-B NTSC / 48K') else '   CONTROL INVALID: plain run was ' + machine
-        print('%-30s trap: %-6s %4d D1: cmds, %2d past the trap, end PCs %s%s' % (
-            name[:30], r['state'], len(r['commands']), r['missed'], ' '.join(sorted(set(pcs[-8:]))), bad), flush=True)
-    print(run_altirra.powershell('shotdiff.ps1', '-Dir', out).strip())
+        plain = plain_run(atr, osrom, a.secs, os.path.join(out, tag + '_plain.png'))
+        if '800 OS-B NTSC / 48K' not in plain:
+            plain += '  (not an 800: Altirra switched it, the disk needs BASIC?)'
+        print('%-28s trap: %-7s %4d D1: cmds, %2d past the trap, end PCs %-24s plain: %s' % (
+            name[:28], r['state'].split(' ')[0], len(r['commands']), r['missed'],
+            ' '.join(sorted(set(pcs[-8:]))) or '-', plain), flush=True)
+    print(run_altirra.powershell('shotsheet.ps1', '-Dir', out).strip())
     print('runs and screenshots in ' + out)
 
 

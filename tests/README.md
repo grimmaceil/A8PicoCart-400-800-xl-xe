@@ -125,9 +125,12 @@ pass. For a real comparison use the survey:
 
 It boots each disk through the trap and from a plain drive (no cartridge),
 on an 800 with OS rev. B, for the same time, screenshots both, and lists
-the disk commands served, those that went past the trap, and where the 6502
-was at the end. `altirra/shotdiff.ps1` then scores how far each trap
-screenshot is from the plain one. Results: [../docs/atr-survey.md](../docs/atr-survey.md).
+the disk commands served, those that went past the trap, where the 6502
+was at the end, and whether either run's CPU stopped (a jam opcode; both
+runs have the debugger on). `altirra/shotsheet.ps1` then puts each pair of
+screenshots side by side, 8 disks per sheet. A disk that stops from the
+plain drive too is the image or the game. Results:
+[../docs/atr-survey.md](../docs/atr-survey.md).
 
 Altirra runs minimised, in portable mode with its own settings file, and is
 stopped if an error box appears. `build/rom/A8PicoCart.rom` and `.lab` come
