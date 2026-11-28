@@ -2,7 +2,7 @@
 
 > **This fork (A8PicoCart-400-800) is adding support for the Atari 400 and
 > 800. Work in progress:** on a real 800 the menu and 8K carts start every
-> time, and 21 of the 29 ATR games tested play, multi-part loads included;
+> time, and 19 of the 29 ATR disks tested play, multi-part loads included;
 > the 800XL needs work on ATRs. Status, hardware findings, test log, next
 > steps and credits:
 > **[docs/400-800-PORT.md](docs/400-800-PORT.md)**.

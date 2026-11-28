@@ -111,7 +111,7 @@ on the 800XL and about 1 in 3 on the 800.
 
 ### What it says
 
-**The 800: 21 of 29 play.** Every failure but two has a reason that isn't
+**The 800: 19 of 29 play.** Every failure but two has a reason that isn't
 the cartridge:
 - #02/#03 and #24 need BASIC (a cartridge on the 800); #22 is a
   Turbo-BASIC XL program (needs an XL).
