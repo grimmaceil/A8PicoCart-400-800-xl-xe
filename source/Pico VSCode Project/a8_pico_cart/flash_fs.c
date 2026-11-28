@@ -36,7 +36,9 @@ typedef struct {
     uint16_t sectors[NUM_FAT_SECTORS];  // map FAT sectors -> flash sectors
 } sector_map;
 
-sector_map fs_map;
+// not zeroed at power-on (saves boot time): flash_fs_mount() reads all of it
+// from flash, or fails before it's used, and flash_fs_create() clears it
+sector_map __uninitialized_ram(fs_map);
 bool fs_map_needs_written[15];
 
 uint8_t used_bitmap[NUM_FLASH_SECTORS];    // we will use 256 flash sectors for 2048 fat sectors

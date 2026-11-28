@@ -51,7 +51,7 @@ int __not_in_flash_func(ENGINE(emulate_boot_rom))(int atrMode) {
         {   // normal cartridge read
             SET_DATA_MODE_OUT;
             addr = pins & ADDR_GPIO_MASK;
-            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(A8PicoCart_rom[addr])) << 13);
+            gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(boot_rom[addr])) << 13);
             // wait for phi2 low
             WAIT_PHI2_LOW();
             SET_DATA_MODE_IN;
@@ -60,7 +60,7 @@ int __not_in_flash_func(ENGINE(emulate_boot_rom))(int atrMode) {
     return data;
 }
 
-void __not_in_flash_func(ENGINE(emulate_XEGS_32k))(char switchable) {
+void __ram_deferred_func(ENGINE(emulate_XEGS_32k))(char switchable) {
 	// 32k
 	RD4_HIGH;
 	RD5_HIGH;
@@ -115,7 +115,7 @@ void __not_in_flash_func(ENGINE(emulate_XEGS_32k))(char switchable) {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_XEGS_64k))(char switchable) {
+void __ram_deferred_func(ENGINE(emulate_XEGS_64k))(char switchable) {
 	// 64k
 	RD4_HIGH;
 	RD5_HIGH;
@@ -170,7 +170,7 @@ void __not_in_flash_func(ENGINE(emulate_XEGS_64k))(char switchable) {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_XEGS_128k))(char switchable) {
+void __ram_deferred_func(ENGINE(emulate_XEGS_128k))(char switchable) {
 	// 128k
 	RD4_HIGH;
 	RD5_HIGH;
@@ -225,7 +225,7 @@ void __not_in_flash_func(ENGINE(emulate_XEGS_128k))(char switchable) {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_bounty_bob))() {
+void __ram_deferred_func(ENGINE(emulate_bounty_bob))() {
 	// 40k
 	RD4_HIGH;
 	RD5_HIGH;
@@ -270,7 +270,7 @@ void __not_in_flash_func(ENGINE(emulate_bounty_bob))() {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_atarimax_128k))() {
+void __ram_deferred_func(ENGINE(emulate_atarimax_128k))() {
 	// 128k
 	RD4_LOW;
 	RD5_HIGH;
@@ -313,7 +313,7 @@ void __not_in_flash_func(ENGINE(emulate_atarimax_128k))() {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_williams))() {
+void __ram_deferred_func(ENGINE(emulate_williams))() {
 	// williams 32k, 64k
 	RD4_LOW;
 	RD5_HIGH;
@@ -355,7 +355,7 @@ void __not_in_flash_func(ENGINE(emulate_williams))() {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_OSS_B))() {
+void __ram_deferred_func(ENGINE(emulate_OSS_B))() {
 	// OSS type B
 	RD5_HIGH;
 	RD4_LOW;
@@ -401,7 +401,7 @@ void __not_in_flash_func(ENGINE(emulate_OSS_B))() {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_OSS_A))(char is034M) {
+void __ram_deferred_func(ENGINE(emulate_OSS_A))(char is034M) {
 	// OSS type A (034M, 043M)
 	RD5_HIGH;
 	RD4_LOW;
@@ -445,7 +445,7 @@ void __not_in_flash_func(ENGINE(emulate_OSS_A))(char is034M) {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_megacart))(int size) {
+void __ram_deferred_func(ENGINE(emulate_megacart))(int size) {
 	// 16k - 128k
 	RD4_HIGH;
 	RD5_HIGH;
@@ -504,7 +504,7 @@ void __not_in_flash_func(ENGINE(emulate_megacart))(int size) {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_SIC))() {
+void __ram_deferred_func(ENGINE(emulate_SIC))() {
 	// 128k
 	RD5_HIGH;
 	RD4_LOW;
@@ -567,7 +567,7 @@ void __not_in_flash_func(ENGINE(emulate_SIC))() {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_SDX))(int size) {
+void __ram_deferred_func(ENGINE(emulate_SDX))(int size) {
 	// 64k/128k
 	RD5_HIGH;
 	RD4_LOW;
@@ -616,7 +616,7 @@ void __not_in_flash_func(ENGINE(emulate_SDX))(int size) {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_diamond_express))(uint8_t cctlAddr) {
+void __ram_deferred_func(ENGINE(emulate_diamond_express))(uint8_t cctlAddr) {
 	// 64k
 	RD5_HIGH;
 	RD4_LOW;
@@ -655,7 +655,7 @@ void __not_in_flash_func(ENGINE(emulate_diamond_express))(uint8_t cctlAddr) {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_blizzard))() {
+void __ram_deferred_func(ENGINE(emulate_blizzard))() {
 	//16k
 	RD4_HIGH;
 	RD5_HIGH;
@@ -692,7 +692,7 @@ void __not_in_flash_func(ENGINE(emulate_blizzard))() {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_turbosoft))(int size) {
+void __ram_deferred_func(ENGINE(emulate_turbosoft))(int size) {
 	// 64k/128k
 	RD4_LOW;
 	RD5_HIGH;
@@ -736,7 +736,7 @@ void __not_in_flash_func(ENGINE(emulate_turbosoft))(int size) {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_atrax))() {
+void __ram_deferred_func(ENGINE(emulate_atrax))() {
 	// 128k
 	RD4_LOW;
 	RD5_HIGH;
@@ -780,7 +780,7 @@ void __not_in_flash_func(ENGINE(emulate_atrax))() {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_microcalc))() {
+void __ram_deferred_func(ENGINE(emulate_microcalc))() {
 	// 32k
 	RD4_LOW;
 	RD5_HIGH;
@@ -819,7 +819,7 @@ void __not_in_flash_func(ENGINE(emulate_microcalc))() {
 	}
 }
 
-void __not_in_flash_func(ENGINE(emulate_phoenix_8k))() {
+void __ram_deferred_func(ENGINE(emulate_phoenix_8k))() {
     // 8k
     RD4_LOW;
     RD5_HIGH;
@@ -851,7 +851,7 @@ void __not_in_flash_func(ENGINE(emulate_phoenix_8k))() {
 	}
 }
 
-void __not_in_flash_func(ENGINE(feed_XEX_loader))() {
+void __ram_deferred_func(ENGINE(feed_XEX_loader))() {
 	RD4_LOW;
 	RD5_LOW;
 

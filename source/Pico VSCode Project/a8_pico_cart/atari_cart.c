@@ -85,10 +85,25 @@ uint32_t measured_s_low = 0, measured_s_period = 0;	// raw measurement, for debu
 
 #define CALL_ENGINE(name, ...)	(ras_mode ? name##_ras(__VA_ARGS__) : name(__VA_ARGS__))
 
+/*
+ * Power-on: a 400/800 holds the 6502 in reset for only ~30-40ms (RC into a
+ * CD4050) and then the OS looks for a cartridge at once. Before main() the
+ * Pico runs at its ~6.5MHz ring oscillator while crt0 copies .data from
+ * flash and zeroes .bss, so keep both small:
+ * - the menu ROM stays in flash (rom.h, const) and is copied to RAM (boot_rom)
+ *   after the clock is raised
+ * - cart_ram is uninitialised and cleared after the clock is raised
+ * - emulation loops not needed for the menu go in .ram_deferred (see
+ *   memmap_custom.ld), copied by atari_cart_main() after the clock is raised
+ */
+#define __ram_deferred_func(name)	__attribute__((section(".ram_deferred." __STRING(name)))) name
+extern uint8_t __ram_deferred_start__[], __ram_deferred_end__[], __ram_deferred_source__[];
+
 #include "rom.h"
 #include "osrom.h"
 
-unsigned char cart_ram[128*1024];
+unsigned char __uninitialized_ram(boot_rom)[8192];	// RAM copy of A8PicoCart_rom
+unsigned char __uninitialized_ram(cart_ram)[128*1024];
 unsigned char cart_d5xx[256] = {0};
 char errorBuf[40];
 
@@ -632,7 +647,7 @@ cleanup:
 #undef WAIT_PHI2_LOW
 #undef CAPTURE_WRITE
 
-void __not_in_flash_func(emulate_standard_8k)() {
+void __ram_deferred_func(emulate_standard_8k)() {
 	// 8k
 	RD4_LOW;
 	RD5_HIGH;
@@ -653,7 +668,7 @@ void __not_in_flash_func(emulate_standard_8k)() {
 	}
 }
 
-void __not_in_flash_func(emulate_standard_16k)() {
+void __ram_deferred_func(emulate_standard_16k)() {
 	// 16k
 	RD4_HIGH;
 	RD5_HIGH;
@@ -786,6 +801,11 @@ void __not_in_flash_func(atari_cart_main)()
 	// overclocking isn't necessary for most functions - but XEGS carts weren't working without it
 	// I guess we might as well have it on all the time.
 	set_sys_clock_khz(250000, true);
+
+	// RAM that crt0 left alone to get here sooner (see "Power-on" above)
+	memcpy(boot_rom, A8PicoCart_rom, sizeof(boot_rom));
+	memcpy(__ram_deferred_start__, __ram_deferred_source__, __ram_deferred_end__ - __ram_deferred_start__);
+	memset(cart_ram, 0, sizeof(cart_ram));
 
 	// XL/XE PHI2 or 400/800 RASTIME on cartridge pin S?
 	measure_bus_timing();
