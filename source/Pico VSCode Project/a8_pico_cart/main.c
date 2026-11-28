@@ -21,14 +21,25 @@
 #include "pico/stdlib.h"
 #include "pico/time.h"
 #include "tusb.h"
+#include "hardware/clocks.h"
+#include "hardware/structs/rosc.h"
+#include "hardware/structs/xip_ctrl.h"
 
 #include "atari_cart.h"
 #include "fatfs_disk.h"
 
 void cdc_task(void);
 
+// Boot diagnostics, for the 400/800 power-on race: flash cache (XIP) reads
+// and misses before main(), most of them crt0 copying .data at the ring
+// oscillator clock. Send '?' on the USB serial port to print them.
+static uint32_t boot_xip_acc, boot_xip_hit;
+
 int main(void)
 {
+    boot_xip_acc = xip_ctrl_hw->ctr_acc;
+    boot_xip_hit = xip_ctrl_hw->ctr_hit;
+
     // check to see if we are plugged into Atari 8-bit
     // by checking for high on PHI2 gpio for 100ms
     gpio_init(ATARI_PHI2_PIN);
@@ -108,6 +119,23 @@ void cdc_task(void)
       char buf[64];
       uint32_t count = tud_cdc_read(buf, sizeof(buf));
       (void) count;
+
+      if (memchr(buf, '?', count))
+      {
+        // each miss is ~32 flash clocks = 128 system clocks (flash divider 4)
+        uint32_t rosc_khz = frequency_count_khz(CLOCKS_FC0_SRC_VALUE_ROSC_CLKSRC);
+        uint32_t div = rosc_hw->div & 0x1f, misses = boot_xip_acc - boot_xip_hit;
+        char line[200];
+        int n = snprintf(line, sizeof line,
+          "A8PicoCart-400-800 boot: ring osc %lu kHz (/%lu); before main() %lu flash reads, %lu misses"
+          " = ~%lu ms of flash waits (~%lu ms with the old /16)\r\n",
+          (unsigned long)rosc_khz, (unsigned long)(div ? div : 32), (unsigned long)boot_xip_acc,
+          (unsigned long)misses, (unsigned long)(rosc_khz ? misses * 128 / rosc_khz : 0),
+          (unsigned long)(rosc_khz && div ? misses * 128 * (16 / div) / rosc_khz : 0));
+        tud_cdc_write(line, n);
+        tud_cdc_write_flush();
+        return;
+      }
 
       // Echo back
       // Note: Skip echo by commenting out write() and write_flush()
