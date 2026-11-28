@@ -151,7 +151,7 @@ STATUS		equ $30		; SIO status
 BUFRLO		equ $32		; SIO buffer pointer (word)
 BFENLO		equ $34		; SIO buffer end (word): our byte count
 RAMTOP		equ $6A
-VSEROR		equ $020C	; IRQ vector: POKEY wants the next serial output byte
+VIMIRQ		equ $0216	; IRQ vector: every IRQ, before the OS sorts them out
 CDEVIC		equ $023A	; SIO command frame: device, command, aux1, aux2
 RAMSIZ		equ $02E4
 MEMTOP		equ $02E5
@@ -161,13 +161,14 @@ DBYTLO		equ $0308
 STACKP		equ $0318	; SIO: stack pointer at entry
 AUDC1		equ $D201
 IRQEN		equ $D20E
+IRQST		equ $D20E
 PBCTL		equ $D303	; PIA CB2 = SIO command line
 AtrStubAddress	equ $0600	; cold start only: hides the cartridge (RD5 low)
 
 ; the cartridge's CCTL window in 400/800 ATR mode: $D500-$D5EF code (copied
 ; by the firmware from this ROM at $BE00), $D5F0-$D5FF registers; keep in
 ; step with AW_* in the firmware (atari_cart.c)
-AW_SAVEROR	equ $D5F0	; word: the OS's VSEROR, for other SIO devices
+AW_SAVEIRQ	equ $D5F0	; word: the OS's VIMIRQ, for every other IRQ
 AW_SAVEINI	equ $D5F2	; word: the program's DOSINI, run after ours on RESET
 AW_CFB		equ $D5F4	; 4 bytes: copy of CDEVIC..CAUX2 (device, command, aux1, aux2)
 AW_DATA		equ $D5F8	; sector buffer port: each access moves to the next byte
@@ -1594,12 +1595,15 @@ LoaderCodeSize	= EndLoaderCode-LoaderCode
 /*
  A 400/800 has no RAM under its OS ROM, so the XL/XE way (a patched OS copied
  there) can't work. Instead the cartridge traps the ROM OS's own SIO routine
- for D1:. SIO sends a command frame from CDEVIC; the first "serial output
- needed" IRQ of that frame lands in AtrTrap (VSEROR), which does the whole
- command through the cartridge and leaves SIO the way SIO itself returns. Any
- other device goes on to the OS's handler and the real SIO bus.
+ for D1:. SIO sends a command frame from CDEVIC; the "serial output needed"
+ IRQ for its first byte lands in AtrIrq (VIMIRQ, which every IRQ goes
+ through, in OS rev. A and B), which does the whole command through the
+ cartridge and leaves SIO the way SIO itself returns. Every other IRQ, and
+ any other device, goes on to the OS's IRQ handler and the real SIO bus.
+ (VIMIRQ, not VSEROR: DOS 2.0S and others put their own serial handlers in
+ VSERIN/VSEROR, but still call the ROM's SIO.)
 
- AtrTrap runs in the CCTL window ($D500-$D5FF), which the firmware's second
+ AtrIrq runs in the CCTL window ($D500-$D5FF), which the firmware's second
  core keeps serving while its first core reads and writes the ATR file, so
  it costs no Atari RAM. The window's code is assembled here for $D500 and
  stored in this ROM at $BE00, where the firmware copies it from.
@@ -1607,10 +1611,10 @@ LoaderCodeSize	= EndLoaderCode-LoaderCode
  Start-up: after CART_CMD_MOUNT_ATR_400 and CART_CMD_ACTIVATE_CART the
  cartridge shows this ROM at $A000 and the window, and the 6502 cold starts.
  The OS finds the cartridge and calls init, before it boots disks:
- atr400_init hooks VSEROR, then (from RAM) hides the cartridge and, on an
+ atr400_init hooks VIMIRQ, then (from RAM) hides the cartridge and, on an
  800 with 48K, gives the program the RAM at $A000-$BFFF the way the OS would
  have, and tells the OS there's no cartridge (TRAMSZ = 0). The OS then boots
- D1: through the trap and runs DOSVEC. RESET resets VSEROR: AtrTrap keeps
+ D1: through the trap and runs DOSVEC. RESET resets VIMIRQ: AtrIrq keeps
  AtrReset in DOSINI (in front of the program's own) to hook it again.
  See docs/atr-400-800.md.
 */
@@ -1694,7 +1698,11 @@ AtrWinStart
 	org $D500
 	opt f+
 
-.proc	AtrTrap			; VSEROR; the OS's IRQ handler pushed A
+.proc	AtrIrq			; VIMIRQ: every IRQ
+	pha
+	lda IRQST
+	and #$10
+	bne chain		; not "serial output needed"
 	lda BUFRLO+1
 	cmp #>CDEVIC
 	bne chain
@@ -1704,7 +1712,8 @@ AtrWinStart
 	lda CDEVIC
 	cmp #$31
 	beq d1
-chain	jmp (AW_SAVEROR)	; not D1: the OS's handler, the real SIO bus
+chain	pla
+	jmp (AW_SAVEIRQ)	; the OS's IRQ handler (for SIO: the real SIO bus)
 
 d1	lda DOSINI+1		; keep AtrReset first in line for RESET (only
 	cmp #>AtrReset		; this window's code is at $D5xx)
@@ -1779,17 +1788,20 @@ x	rts
 	jmp (AW_SAVEINI)
 	.endp
 
-.proc	AtrInstall		; VSEROR -> AtrTrap, once (no SIO is running now)
-	lda VSEROR+1
-	cmp #>AtrTrap
+.proc	AtrInstall		; VIMIRQ -> AtrIrq, once
+	lda VIMIRQ+1
+	cmp #>AtrIrq
 	beq x
-	mwa VSEROR AW_SAVEROR
-	mwa #AtrTrap VSEROR
+	php
+	sei
+	mwa VIMIRQ AW_SAVEIRQ
+	mwa #AtrIrq VIMIRQ
+	plp
 x	rts
 	.endp
 
 AtrWinCodeEnd
-	.if AtrWinCodeEnd > AW_SAVEROR
+	.if AtrWinCodeEnd > AW_SAVEIRQ
 	.error "400/800 ATR window code overlaps its registers"
 	.endif
 	org AW_SIG
