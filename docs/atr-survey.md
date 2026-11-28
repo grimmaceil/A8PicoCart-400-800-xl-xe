@@ -157,9 +157,9 @@ games crash later.
 ### Room in the trap's window
 
 The window code (`AtrWin` in `A8PicoCart.asm`, at $D500) is 229 bytes plus
-the registers at $D5F0-$D5FF. A VSEROR hook needs ~12 bytes of code and 2
-bytes for the saved vector. To make room: share the command-frame test
-between the two entry points (as a subroutine), and look for other savings
-in `AtrIrq`'s exit and `xfer`. Note that separate read and write copy loops,
-though faster (15-18 cycles per byte instead of 33), would cost bytes, not
-save them.
+the registers at $D5F0-$D5FF; a VSEROR hook needs ~12 bytes of code and 2
+for the saved vector, and 11 are free. The plan
+([400-800-PORT.md](400-800-PORT.md), next step 2): the Pico writes the
+routine for each command into the window while the 6502 waits, so only a
+small fixed part stays resident, and the copy loop (with a sector checksum)
+moves out of it. That makes room for the VSEROR hook.
