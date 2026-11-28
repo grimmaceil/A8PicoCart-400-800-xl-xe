@@ -1,5 +1,51 @@
 # A8PicoCart (UnoCart on a Raspberry Pi Pico clone)
 
+> **This fork (A8PicoCart-400-800) adds support for the Atari 400 and 800.**
+> Same PCB and Pico clone as the original; only the firmware changes. Flash
+> `firmware/a8_pico_cart.uf2` from this repository. On an XL/XE the bus
+> timing is the original's: the XL/XE emulation loops compile to the same
+> instructions as upstream's.
+>
+> **Why the original fails on a 400/800.** On the XL/XE, cartridge pin S is
+> PHI2, the clock the cart times every bus cycle from. On a stock 400 or 800,
+> pin S carries **RASTIME** instead (400: Z104C on the motherboard; 800: the
+> personality board): NAND(PHI1, PHI2 delayed ~100ns by an LC delay line).
+> It falls when PHI2 falls, is low for only ~100ns, and is high for the rest
+> of the cycle. The firmware took its rise for "PHI2 high", ~100ns into PHI1,
+> and read the address bus and S4/S5/CCTL before they had settled. The result
+> was wrong bytes, missed menu commands, and the cart driving the data bus
+> during CPU writes to RAM: the garbled menu, freezes and crashes reported on
+> 400/800s.
+>
+> **What the firmware does now**
+> - At start-up it measures pin S. PHI2 is low half the cycle; RASTIME is
+>   low for under a third. On a 400/800 it times each bus cycle from the pin S
+>   fall (= PHI2 falling) and reads the bus ~200ns later, when the address is
+>   valid, putting data on the bus as early as the XL/XE code does
+>   (`bus_timing.h`, `cart_engines.h`).
+> - It serves the menu sooner after power-on. A 400/800 releases reset ~30-40ms
+>   after power-on and looks for a cartridge at once, while the Pico spent tens
+>   of ms copying and clearing RAM before `main()` at its slow boot clock.
+>   That work is now done after the clock is raised (`memmap_custom.ld`).
+> - It drives RD4/RD5 at 12mA. The 800 pulls them down with 680 ohms
+>   (R108/R109), more than the Pico's default 4mA can hold high comfortably.
+> - ATR files show "ATR needs an XL/XE computer" on a 400/800. ATR mode loads
+>   a patched OS into RAM under the OS ROM, which only the XL/XE has.
+>
+> **Limits.** Cartridges and XEX files only on a 400/800, no ATR. A 400 or
+> 800 with the "PHI2 on pin S" modification (or an Incognito/RAMROM board
+> that provides PHI2) is detected as an XL and works as before. If a machine
+> ever comes up without the menu, press RESET once.
+>
+> **Testing.** Verified by building, by comparing the XL/XE code
+> instruction by instruction with the original, and by running the firmware
+> in an RP2040 emulator against simulated XL/XE and 400/800 buses
+> ([tests/README.md](tests/README.md)). Not yet run on a real 400 or 800:
+> reports welcome.
+>
+> **Building.** `./build.sh` (Linux/WSL) with Pico SDK 1.5.1, CMake and the
+> Arm GNU toolchain; tests: `tests/run_tests.sh` and `tests/sim/run_all.sh`.
+
 The A8PicoCart is a multi-cart for the Atari 8-bit (XL/XE) which you can make at home with only basic soldering skills.
 It is based on my earlier UnoCart design but uses a very inexpensive Raspberry Pi Pico clone (£2-3) for an easy build.
 
@@ -69,6 +115,7 @@ changing the filament at the correct z-position when printing a8pico_logo.stl. Y
 
 * 7 Oct 2023 - Add new PCB & case design files to make it impossible to insert USB when plugged into Atari. Add support for Microcart (CAR type 52) cartridges. Updated manual.
 * 29 Oct 2023 - Adds 3 new cartridge types (thanks to ascrnet)
+* 27 Nov 2026 - (A8PicoCart-400-800 fork) Atari 400/800 support: RASTIME bus timing, faster power-on, stronger RD4/RD5, ATR refused on 400/800
 
 ## Credits
 
