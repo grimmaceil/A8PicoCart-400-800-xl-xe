@@ -797,6 +797,10 @@ void __not_in_flash_func(atari_cart_main)()
     gpio_set_dir_in_masked(ADDR_GPIO_MASK|DATA_GPIO_MASK|CCTL_GPIO_MASK|PHI2_GPIO_MASK|RW_GPIO_MASK|S4_GPIO_MASK|S5_GPIO_MASK);
     gpio_set_dir(RD4_PIN, GPIO_OUT);
     gpio_set_dir(RD5_PIN, GPIO_OUT);
+	// The 800 pulls RD4/RD5 down with 680 ohms (R108/R109, into the 74LS32
+	// RAM disable gates): 4.9mA at 3.3V, more than the default 4mA pad drive.
+	gpio_set_drive_strength(RD4_PIN, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_set_drive_strength(RD5_PIN, GPIO_DRIVE_STRENGTH_12MA);
 
 	// overclocking isn't necessary for most functions - but XEGS carts weren't working without it
 	// I guess we might as well have it on all the time.
