@@ -44,7 +44,11 @@ writes, and answers the menu's `$D5DF` command handshake.
   late or settles (`clockstart=ms`, `wobble=ms`), or never starts
 - power-up: RD5 rises first thing in `main()` (`rd5by=ms`) and stays high
   until the menu is served (`readyby=ms`), even with no Atari clock
-  (`readyonly`: stop there)
+  (`readyonly`: stop there). `reset=por` makes it a power-on (the firmware
+  then measures the bus until 200ms after boot); the default, `reset=run`,
+  looks like the RUN pin (rp2040js doesn't model CHIP_RESET)
+- `badcmd`: ACTIVATE_CART ($FF) with nothing chosen, as a misread command
+  byte would be, must be refused with a message, not switch the cart off
 
 Each run's script starts once the menu loop has started (`cart_d5xx[0]` =
 $11, found through the map file); without a map file (the upstream
@@ -57,7 +61,7 @@ upstream control (checked against upstream's own `rom.h`, from git).
 `node sim/bus_sim.mjs <uf2> <xl|ras> <expect-pass|expect-fail> <map>` also
 takes `tads=` (address settle, ns), `td=` (RASTIME low, ns), `period=`,
 `setup=` (when data must be on the bus), `cctl=`, `clockstart=`, `wobble=`,
-`readyby=`, `rd5by=`, `readyonly`, `maxms=` (simulated time limit), `rom=`
+`readyby=`, `rd5by=`, `readyonly`, `reset=`, `badcmd`, `maxms=` (simulated time limit), `rom=`
 (another `rom.h`), `fs=`, `dirtest=`, `engine=NAME[:arg]` and `fn=` to probe
 margins and reproduce problems.
 
