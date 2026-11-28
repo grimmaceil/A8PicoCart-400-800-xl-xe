@@ -116,7 +116,9 @@ on the 800XL and about 1 in 3 on the 800.
 **The 800: 19 of 29 play.** Every failure but two has a reason that isn't
 the cartridge:
 - #02/#03 and #24 need BASIC (a cartridge on the 800); #22 is a
-  Turbo-BASIC XL program (needs an XL).
+  Turbo-BASIC XL program (needs an XL). From `cc5403c` the cart can be the
+  BASIC cartridge too: an 8K image in `/BASIC-ROM` on the cart, OPTION held
+  while choosing the ATR. To test.
 - #17 and #29 crash from a plain drive in Altirra too: the images or the
   games, at least on a 48K 800.
 - #04 shows "#033", exactly what the plain drive shows in Altirra; #07
