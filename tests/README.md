@@ -10,7 +10,10 @@ Build first: `./build.sh` (Linux/WSL, Pico SDK 1.5.1) puts
 ## Unit tests: `run_tests.sh`
 
 Host `gcc` tests of `bus_timing_classify()`, the rule that tells PHI2 (XL/XE)
-from RASTIME (400/800) on cartridge pin S and picks the bus sample point.
+from RASTIME (400/800) on cartridge pin S and picks the bus sample point, and
+of `atr_sio.c`, the drive behind the 400/800 ATR mode
+([docs/atr-400-800.md](../docs/atr-400-800.md)): every disk command on
+in-memory SD, ED, DD and 512-byte-sector images.
 
 ## Bus simulation: `sim/run_all.sh`
 
@@ -27,7 +30,11 @@ writes, and answers the menu's `$D5DF` command handshake.
 - the cartridge loops (standard 8K, XEGS, Atarimax, MegaCart, XEX loader),
   white box: `cart_ram` is filled with a pattern and the CPU is pointed at
   the loop
-- controls that must fail: upstream firmware, and the XL/XE loop, on a
+- the 400/800 ATR mode's bus loop (`emulate_atr400`, core 1's), white box,
+  also at the timing margins: the boot ROM while visible and nothing while
+  hidden (RD5 low), the $D5xx window and its registers, the data port,
+  and `AW_GO`, with the script playing core 0 through the firmware's RAM
+- controls that must fail: upstream firmware, and the XL/XE loops, on a
   400/800 bus
 
 Needs Node 18+. The first run installs rp2040js and downloads the RP2040 B1
@@ -46,3 +53,22 @@ Atari 400 or 800.
 Reads `arm-none-eabi-objdump -d` output and reports, for each emulation loop,
 the worst-case cycles from seeing PHI2 (or, for the 400/800 loops, sampling
 the bus) to driving the data bus.
+
+## The 400/800 ATR mode in Altirra: `altirra/run_all.py`
+
+Windows, with [Altirra](https://www.virtualdub.org/altirra.html) (4.40) and
+the 400/800 OS ROMs (rev. A and B, NTSC and PAL, found by CRC in `--osdir`):
+
+    python tests/altirra/run_all.py --rom build/rom/A8PicoCart.rom --osdir DIR [--games DIR]
+
+Runs the boot ROM's real 6502 code against the real OS ROMs on an emulated
+800, with an Altirra custom device (`altirra/a8pc400.atdevice.in`) modelling
+the cartridge. The test disk (`altirra/atrtest.asm`, built by
+`altirra/mkatrtest.py` as SD, ED and DD images) boots through the trap and
+checks SIO through it, then again after a warm start; at 16K to 48K; and
+from the menu (also on an 800XL, which must keep the XL/XE path). `--games`
+adds your own boot disks (25 seconds each, a screenshot each). Altirra runs
+minimised, in portable mode with its own settings file, and is stopped if an
+error box appears. `build/rom/A8PicoCart.rom` and `.lab` come from MADS
+(`mads A8PicoCart.asm -o:... -t:...`); `$ALTIRRA` and `$MADS` locate the
+tools.

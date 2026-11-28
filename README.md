@@ -30,10 +30,17 @@
 >   That work is now done after the clock is raised (`memmap_custom.ld`).
 > - It drives RD4/RD5 at 12mA. The 800 pulls them down with 680 ohms
 >   (R108/R109), more than the Pico's default 4mA can hold high comfortably.
-> - ATR files show "ATR needs an XL/XE computer" on a 400/800. ATR mode loads
->   a patched OS into RAM under the OS ROM, which only the XL/XE has.
+> - **ATR files on a 400/800** (a prototype, not yet run on a real one).
+>   The XL/XE ATR mode loads a patched OS into RAM under the OS ROM, which a
+>   400/800 doesn't have. There the menu instead has the cart trap the ROM
+>   OS's own SIO routine for D1: (through VIMIRQ), with the trap's code in
+>   the cart's $D5xx window: no Atari RAM used, 48K free on an 800. The
+>   Pico's second core serves the bus while the first reads and writes the
+>   ATR. Meant for software that uses the OS's SIO routine (the OS boot,
+>   most boot disks, DOS 2.x and MyDOS); not for custom SIO loaders or
+>   copy protection. See [docs/atr-400-800.md](docs/atr-400-800.md).
 >
-> **Limits.** Cartridges and XEX files only on a 400/800, no ATR. A 400 or
+> **Limits.** On a 400/800, ATR only through the OS's SIO (above). A 400 or
 > 800 with the "PHI2 on pin S" modification (or an Incognito/RAMROM board
 > that provides PHI2) is detected as an XL and works as before. If a machine
 > ever comes up without the menu, press RESET once.
@@ -41,11 +48,13 @@
 > **Testing.** Verified by building, by comparing the XL/XE code
 > instruction by instruction with the original, and by running the firmware
 > in an RP2040 emulator against simulated XL/XE and 400/800 buses
-> ([tests/README.md](tests/README.md)). Not yet run on a real 400 or 800:
-> reports welcome.
+> ([tests/README.md](tests/README.md)); the 400/800 ATR mode also in Altirra
+> with the real 400/800 OS ROMs and a model of the cart. Not yet run on a
+> real 400 or 800: reports welcome.
 >
 > **Building.** `./build.sh` (Linux/WSL) with Pico SDK 1.5.1, CMake and the
-> Arm GNU toolchain; tests: `tests/run_tests.sh` and `tests/sim/run_all.sh`.
+> Arm GNU toolchain; tests: `tests/run_tests.sh` and `tests/sim/run_all.sh`
+> (and, with Altirra and the 400/800 OS ROMs, `tests/altirra/run_all.py`).
 
 The A8PicoCart is a multi-cart for the Atari 8-bit (XL/XE) which you can make at home with only basic soldering skills.
 It is based on my earlier UnoCart design but uses a very inexpensive Raspberry Pi Pico clone (£2-3) for an easy build.
