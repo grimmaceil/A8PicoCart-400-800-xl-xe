@@ -840,7 +840,14 @@ void __not_in_flash_func(atari_cart_main)()
 					strcpy(path, curPath); // file in current directory
 				strcat(path, "/");
 				strcat(path, entry[n].filename);
-				if (strcasecmp(get_filename_ext(entry[n].filename), "ATR")==0)
+				if (strcasecmp(get_filename_ext(entry[n].filename), "ATR")==0 && ras_mode)
+				{	// ATR mode loads a patched OS into the RAM under the OS ROM,
+					// which a 400/800 doesn't have
+					cartType = CART_TYPE_NONE;
+					cart_d5xx[0x01] = 4;	// error
+					strcpy((char*)&cart_d5xx[0x02], "ATR needs an XL/XE computer");
+				}
+				else if (strcasecmp(get_filename_ext(entry[n].filename), "ATR")==0)
 				{	// ATR
 					cart_d5xx[0x01] = 3;	// ATR
 					cartType = CART_TYPE_ATR;
