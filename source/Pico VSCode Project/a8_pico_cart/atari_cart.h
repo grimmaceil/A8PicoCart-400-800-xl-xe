@@ -17,6 +17,8 @@
 
 #define ATARI_PHI2_PIN        22    // used on boot to check if we are plugged into an atari or usb
 
+void atari_cart_power_on(void);	// first thing in main(): RD5 high (see atari_cart.c)
+void atari_cart_usb_mode(void);		// not on an Atari after all: RD4/RD5 let go
 void atari_cart_main();
 
 #endif

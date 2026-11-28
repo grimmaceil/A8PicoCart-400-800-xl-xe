@@ -69,6 +69,38 @@
 #define SET_DATA_MODE_OUT   gpio_set_dir_out_masked(DATA_GPIO_MASK)
 #define SET_DATA_MODE_IN    gpio_set_dir_in_masked(DATA_GPIO_MASK)
 
+#define RD_GPIO_MASK		((1u << RD4_PIN) | (1u << RD5_PIN))
+
+/*
+ Power-on, RD5 first. An 800's OS reads $A000 in its RAM test ~0.25ms after
+ the 6502 starts (~35-40ms after power-on). If RD5 is still low then, the RAM
+ there answers, the OS sizes RAM to 48K and never looks for a cartridge. With
+ RD5 high the OS instead waits until its cartridge check, ~329ms after a cold
+ start, before it needs the menu ROM; the bus floats until the cart serves it,
+ which the OS tolerates (Altirra with the real OS ROMs: docs/atr-400-800.md,
+ "First hardware results"). So main() raises RD5 before anything else, and
+ atari_cart_main() leaves RD4/RD5 alone. On an XL/XE it only makes TRIG3 agree
+ a few ms sooner with what the cart will be.
+
+ The 800 pulls RD4/RD5 down with 680 ohms (R108/R109, into the 74LS32 RAM
+ disable gates): 4.9mA at 3.3V, more than the default 4mA pad drive.
+*/
+void atari_cart_power_on(void)
+{
+	gpio_init_mask(RD_GPIO_MASK);	// SIO, input, output latch 0
+	gpio_set_drive_strength(RD4_PIN, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_set_drive_strength(RD5_PIN, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_put(RD5_PIN, 1);			// RD4 low, RD5 high (the menu is an 8K cart)
+	gpio_set_dir_out_masked(RD_GPIO_MASK);
+}
+
+// main() found no Atari clock: we're on USB, so stop driving RD4/RD5
+void atari_cart_usb_mode(void)
+{
+	gpio_set_dir_in_masked(RD_GPIO_MASK);
+	gpio_put(RD5_PIN, 0);
+}
+
 /*
  * Bus cycle framing for XL/XE (pin S = PHI2) and stock 400/800 (pin S = RASTIME).
  * See bus_timing.h for the hardware background.
@@ -805,13 +837,20 @@ void emulate_cartridge(int cartType) {
  At power-on the Atari's clock may still be starting (the 800's 3.58MHz
  oscillator runs off its +12V rail) while the Pico, which now boots in a few
  ms, is already measuring. So measure_bus_timing() repeats the measurement
- until two in a row agree and the period is plausible, for up to ~0.5s,
- rather than falling back to XL/XE timing on the first odd reading.
+ until two in a row agree and the period is plausible, rather than falling
+ back to XL/XE timing on the first odd reading.
+
+ But it stops at MEASURE_DEADLINE_MS after the Pico's boot, whatever it has:
+ with RD5 high from power-on (atari_cart_power_on) an 800's OS needs the menu
+ ROM at its cartridge check, ~329ms after its 6502 starts, which is itself
+ ~35-40ms after power-on. Then it takes the last plausible measurement, or
+ XL/XE timing if there was none (no clock: nothing to serve yet anyway).
 */
 #define MEASURE_CYCLES		128		// ~72us per attempt
-#define MEASURE_TIMEOUT		2000000	// polls, ~56ms at 250MHz
-#define MEASURE_MAX_TRIES	2000	// ~0.15s of clean attempts, more if pin S stalls
+#define MEASURE_TIMEOUT		200000	// polls, ~6ms at 250MHz; pin S toggles every ~0.56us
+#define MEASURE_DEADLINE_MS	250		// ms since the Pico's boot: the menu is served by then
 uint32_t measured_s_low_min, measured_s_low_max, measured_tries, measured_at_ms;
+bool measured_stable;				// false: stopped by MEASURE_DEADLINE_MS
 
 typedef struct { uint32_t low, period, low_min, low_max; } pin_s_timing_t;
 
@@ -859,8 +898,9 @@ void __not_in_flash_func(measure_bus_timing)()
 	systick_hw->cvr = 0;
 	systick_hw->csr = 0x5;	// ENABLE | CLKSOURCE=processor
 
+	// the timer counts us since boot, with interrupts off too
 	uint32_t tries = 0;
-	while (tries < MEASURE_MAX_TRIES && !stable) {
+	while (!stable && (tries < 2 || time_us_32() < MEASURE_DEADLINE_MS * 1000u)) {
 		tries++;
 		if (!measure_pin_s(&cur)) { have_prev = false; continue; }
 		bool plausible = cur.period >= BUS_PERIOD_MIN_CYCLES && cur.period <= BUS_PERIOD_MAX_CYCLES;
@@ -871,6 +911,7 @@ void __not_in_flash_func(measure_bus_timing)()
 	restore_interrupts(irq);
 
 	measured_tries = tries;
+	measured_stable = stable;
 	measured_at_ms = to_ms_since_boot(get_absolute_time());
 	if (have_prev) {
 		measured_s_low = prev.low;
@@ -889,8 +930,9 @@ void __not_in_flash_func(measure_bus_timing)()
      R25/24-31 139 a2 t5
  R = 400/800 (RASTIME) timing, X = XL/XE (PHI2) timing; then pin S low time
  average/min-max and period, in 4ns core clock cycles; aN = measurements it
- took to get two that agree (1 = the Atari's clock was steady at once); tN =
- ms from the Pico's clocks starting to the menu being served.
+ took to get two that agree (2 = the Atari's clock was steady at once), or dN
+ = none agreed by MEASURE_DEADLINE_MS (N capped at 99); tN = ms from the
+ Pico's boot to the menu being served.
 */
 #ifndef SHOW_BUS_TIMING_IN_MENU
 #define SHOW_BUS_TIMING_IN_MENU 1
@@ -905,10 +947,11 @@ static void show_bus_timing_in_menu(void)
 {
 	static const char credit[] = "Electrotrains 2023";
 	const size_t gap = 22, len = sizeof(credit) - 1;
-	char text[22];
-	int n = snprintf(text, sizeof text, "%c%lu/%lu-%lu %lu a%lu t%lu", ras_mode ? 'R' : 'X',
+	char text[23];	// up to the 22 blank characters, and the NUL
+	int n = snprintf(text, sizeof text, "%c%lu/%lu-%lu %lu %c%lu t%lu", ras_mode ? 'R' : 'X',
 		(unsigned long)measured_s_low, (unsigned long)measured_s_low_min, (unsigned long)measured_s_low_max,
-		(unsigned long)measured_s_period, (unsigned long)measured_tries, (unsigned long)measured_at_ms);
+		(unsigned long)measured_s_period, measured_stable ? 'a' : 'd',
+		(unsigned long)(measured_tries < 99 ? measured_tries : 99), (unsigned long)measured_at_ms);
 	if (n > (int)sizeof(text) - 1) n = sizeof(text) - 1;
 	for (size_t i = gap; i + len <= sizeof(boot_rom); i++) {
 		size_t j = 0;
@@ -1007,15 +1050,12 @@ void atr400_run(void)
 
 void __not_in_flash_func(atari_cart_main)()
 {
-    gpio_init_mask(ALL_GPIO_MASK);
+	// RD4/RD5 are already outputs (atari_cart_power_on): re-initialising them
+	// would make them inputs for a moment, and the 800's pull-downs would
+	// drop RD5
+    gpio_init_mask(ALL_GPIO_MASK & ~RD_GPIO_MASK);
 
     gpio_set_dir_in_masked(ADDR_GPIO_MASK|DATA_GPIO_MASK|CCTL_GPIO_MASK|PHI2_GPIO_MASK|RW_GPIO_MASK|S4_GPIO_MASK|S5_GPIO_MASK);
-    gpio_set_dir(RD4_PIN, GPIO_OUT);
-    gpio_set_dir(RD5_PIN, GPIO_OUT);
-	// The 800 pulls RD4/RD5 down with 680 ohms (R108/R109, into the 74LS32
-	// RAM disable gates): 4.9mA at 3.3V, more than the default 4mA pad drive.
-	gpio_set_drive_strength(RD4_PIN, GPIO_DRIVE_STRENGTH_12MA);
-	gpio_set_drive_strength(RD5_PIN, GPIO_DRIVE_STRENGTH_12MA);
 
 	// overclocking isn't necessary for most functions - but XEGS carts weren't working without it
 	// I guess we might as well have it on all the time.

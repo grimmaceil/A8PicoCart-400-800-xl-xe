@@ -19,6 +19,14 @@
  * other cycles, that CCTL writes are captured, and that the menu's command
  * handshake ($D5DF write, then polling $D500 for $11) works.
  *
+ * The bus script starts once the cart serves the menu: with a map file, when
+ * the menu loop has started (cart_d5xx[0] = $11); without one (upstream),
+ * when RD5 goes high. RD5 must then have stayed high since it first rose:
+ * the firmware raises it first thing in main(), long before the menu, and a
+ * drop in between would make an 800 skip the cartridge. readyby=ms fails a
+ * menu served later than that, rd5by=ms an RD5 raised later than that, and
+ * readyonly stops once the menu is served (for runs with no Atari clock).
+ *
  * Usage: node bus_sim.mjs <firmware.uf2> <xl|ras> [expect-pass|expect-fail] [map file]
  * The bootrom comes from rp2040js's demo/bootrom.ts (see README.md).
  */
@@ -80,7 +88,9 @@ const symbolAt = (name) => {
 };
 
 // ---- the menu ROM, for expected cartridge read data ----
-const romH = readFileSync(new URL('../../source/Pico VSCode Project/a8_pico_cart/rom.h', import.meta.url), 'utf8');
+// rom=<rom.h>: the firmware's own menu ROM, when it isn't this tree's (upstream)
+const romOpt = opts.find((x) => x.startsWith('rom='));
+const romH = readFileSync(romOpt ? romOpt.slice(4) : new URL('../../source/Pico VSCode Project/a8_pico_cart/rom.h', import.meta.url), 'utf8');
 const rom = [...romH.split('{')[1].split('}')[0].matchAll(/0x([0-9a-f]{2})/g)].map((m) => parseInt(m[1], 16));
 
 // ---- bus script ----
@@ -270,7 +280,7 @@ for (let i = 0; i < 32; i++) cartRead(rnd() & 0x1fff);
 }
 
 // ---- bus state as a function of time ----
-let kStart = Infinity;		// script starts when the cart is ready (RD5 high)
+let kStart = Infinity;		// script starts when the cart serves the menu (see the top)
 const cycleAt = (k) => (k >= kStart && k - kStart < script.length ? script[k - kStart] : idle(k));
 const garbage = (k, t) => {
 	let x = (Math.imul(k, 2654435761) ^ Math.imul(Math.floor(t / 10), 40503)) >>> 0;
@@ -310,9 +320,9 @@ function busInputs(t) {
 }
 
 // ---- run ----
-let applied = -1;
+let applied = null;	// nothing applied yet: the first call sets every pin
 function applyInputs(v) {
-	const diff = (applied ^ v) >>> 0;
+	const diff = applied === null ? 0x3ffffff : (applied ^ v) >>> 0;
 	if (!diff) return;
 	for (let p = 0; p < 26; p++) if (diff & (1 << p)) mcu.gpio[p].setInputValue(!!(v & (1 << p)));
 	applied = v;
@@ -335,14 +345,27 @@ const pollDone = new Set();	// poll groups answered with $11
 const END_SLACK = 50;
 let nextCheck = { k: 0, stage: 0 };
 const checkTimes = (k) => [k * T + HALF + 40, k * T + T - CHECK_EARLY, k * T + T + CHECK_LATE];
-let readyAt = null;
-const maxNanos = 400e6;	// 400ms of simulated time is plenty
+let readyAt = null, rd5At = null, rd5Up = false, rd5Drops = 0;
+const READY_BY = optNum('readyby', Infinity) * 1e6, RD5_BY = optNum('rd5by', Infinity) * 1e6;
+const readyOnly = opts.includes('readyonly');
+// the menu loop sets cart_d5xx[0] = $11 as it starts (emulate_boot_rom)
+let menuFlag = null;
+if (mapPath) { try { menuFlag = symbolAt('cart_d5xx') - 0x20000000; } catch { menuFlag = null; } }
+const maxNanos = optNum('maxms', 400) * 1e6;	// 400ms of simulated time is plenty
 
 while (sim.clock.nanos < maxNanos) {
 	const t = sim.clock.nanos;
 	applyInputs(busInputs(t));
-	if (kStart === Infinity && mcu.gpio[RD5].outputEnable && mcu.gpio[RD5].outputValue) {
+	const rd5High = mcu.gpio[RD5].outputEnable && mcu.gpio[RD5].outputValue;
+	if (rd5At === null && rd5High) rd5At = t;
+	if (rd5Up && !rd5High && readyAt === null) {
+		rd5Drops++;
+		fail(`RD5 ${mcu.gpio[RD5].outputEnable ? 'driven low' : 'not driven'} at ${(t / 1e6).toFixed(3)}ms, after rising at ${(rd5At / 1e6).toFixed(3)}ms and before the menu was served`);
+	}
+	rd5Up = rd5High;
+	if (kStart === Infinity && rd5High && (menuFlag === null || mcu.sram[menuFlag] === 0x11)) {
 		readyAt = t;
+		if (readyOnly) break;
 		kStart = Math.floor(t / T) + 20;
 		nextCheck = { k: kStart, stage: 0 };
 		if (engine) {
@@ -406,14 +429,20 @@ const reads = script.filter((c) => c.expect !== undefined).length;
 const groups = new Set(script.filter((c) => c.poll !== undefined).map((c) => c.group ?? 0));
 if ([...groups].some((g) => !pollDone.has(g))) results.pollAnswered = false;
 const actions = script.filter((c) => c.action).length, actionsRun = script.filter((c) => c.done).length;
-const ok = readyAt !== null && results.readsBad === 0 && results.contention === 0 && results.actionsBad === 0 && actionsRun === actions && (engine || results.pollAnswered) && results.pollBad === 0 && results.readsOk === 2 * reads;
+const timingOk = readyAt !== null && readyAt <= READY_BY && rd5At !== null && rd5At <= RD5_BY && rd5Drops === 0;
+if (readyAt !== null && readyAt > READY_BY) fail(`menu served at ${(readyAt / 1e6).toFixed(2)}ms, want by ${READY_BY / 1e6}ms`);
+if (rd5At !== null && rd5At > RD5_BY) fail(`RD5 high at ${(rd5At / 1e6).toFixed(2)}ms, want by ${RD5_BY / 1e6}ms`);
+const ok = timingOk && (readyOnly || (results.readsBad === 0 && results.contention === 0 && results.actionsBad === 0 && actionsRun === actions && (engine || results.pollAnswered) && results.pollBad === 0 && results.readsOk === 2 * reads));
 const g = (n) => (symbols[n] !== undefined ? readRam32(symbols[n]) : '?');
-console.log(`${uf2Path.split(/[\\/]/).pop()}${engine ? `  ${engine.fn}(${engine.arg})` : ''}  pin S = ${mode === 'xl' ? 'PHI2 (XL/XE)' : `RASTIME (400/800, low ${RAS_LOW}ns)`}  period ${T.toFixed(1)}ns  tADS ${T_ADS}ns`);
-console.log(`  cart ready (RD5 high) at ${readyAt === null ? 'never' : (readyAt / 1e6).toFixed(2) + 'ms simulated'};  firmware: ras_mode=${g('ras_mode') === '?' ? '?' : g('ras_mode') & 0xff} measured low/period=${g('measured_s_low')}/${g('measured_s_period')} cycles, sample delay ${g('ras_sample_delay')}`);
+const ms = (t) => (t === null ? 'never' : (t / 1e6).toFixed(2) + 'ms');
+console.log(`${uf2Path.split(/[\\/]/).pop()}${engine ? `  ${engine.fn}(${engine.arg})` : ''}  pin S = ${mode === 'xl' ? 'PHI2 (XL/XE)' : `RASTIME (400/800, low ${RAS_LOW}ns)`}  period ${T.toFixed(1)}ns  tADS ${T_ADS}ns${CLOCK_START ? `  clock from ${CLOCK_START / 1e6}ms` : ''}`);
+console.log(`  RD5 high at ${ms(rd5At)}${rd5Drops ? `, dropped ${rd5Drops}x` : ''}; menu served at ${ms(readyAt)} simulated;  firmware: ras_mode=${g('ras_mode') === '?' ? '?' : g('ras_mode') & 0xff} measured low/period=${g('measured_s_low')}/${g('measured_s_period')} cycles, sample delay ${g('ras_sample_delay')}`);
+if (!readyOnly) {
 console.log(`  cart/CCTL reads correct: ${results.readsOk / 2}/${reads}  (wrong ${results.readsBad})`);
 console.log(`  bus driven during other cycles: ${results.contention}`);
 if (actions) console.log(`  firmware state checks: ${actionsRun - results.actionsBad}/${actions} passed`);
 if (!engine) console.log(`  $D5DF command -> $D500 = $11 handshake: ${results.pollAnswered ? `answered after ${results.pollCycles} polls` : 'NO ANSWER'}${results.pollBad ? `, ${results.pollBad} bad polls` : ''}`);
+}
 if (symbols.boot_rom !== undefined && !engine) {
 	const b = symbols.boot_rom - 0x20000000, toAscii = (c) => String.fromCharCode(c < 0x40 ? c + 0x20 : c < 0x60 ? c - 0x40 : c);
 	console.log(`  menu credits line: "${[...mcu.sram.subarray(b + BANNER_GAP[0], b + BANNER_GAP[1] + 18)].map(toAscii).join('')}"`);

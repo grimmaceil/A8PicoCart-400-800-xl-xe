@@ -40,6 +40,10 @@ int main(void)
     boot_xip_acc = xip_ctrl_hw->ctr_acc;
     boot_xip_hit = xip_ctrl_hw->ctr_hit;
 
+    // RD5 high before anything else: a 400/800 sizes its RAM (and so decides
+    // whether there's a cartridge) ~0.25ms after its 6502 starts
+    atari_cart_power_on();
+
     // check to see if we are plugged into Atari 8-bit
     // by checking for high on PHI2 gpio for 100ms
     gpio_init(ATARI_PHI2_PIN);
@@ -52,6 +56,7 @@ int main(void)
 
   // we are presumably powered from USB
   // enter USB mass storage mode
+  atari_cart_usb_mode();
 
   stdio_init_all();   // for serial output, via printf()
   printf("Start up\n");  

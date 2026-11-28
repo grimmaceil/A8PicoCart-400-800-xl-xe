@@ -14,7 +14,8 @@ fails=0
 run() { node bus_sim.mjs "$@" || { echo "  ^^^ UNEXPECTED RESULT"; fails=$((fails+1)); }; echo; }
 
 echo "### this firmware"
-run "$NEW" ras expect-pass "$NEWMAP"
+# RD5 high first thing in main(), and kept high until the menu is served
+run "$NEW" ras expect-pass "$NEWMAP" rd5by=1
 run "$NEW" ras expect-pass "$NEWMAP" td=70
 run "$NEW" ras expect-pass "$NEWMAP" td=130
 run "$NEW" ras expect-pass "$NEWMAP" period="$PAL"
@@ -25,6 +26,10 @@ run "$NEW" xl expect-pass "$NEWMAP" period="$PAL"
 run "$NEW" ras expect-pass "$NEWMAP" cctl=120
 # the Atari's clock still settling when the cart measures it
 run "$NEW" ras expect-pass "$NEWMAP" wobble=20
+# ... starting late (pin S high meanwhile), and not at all: the menu is
+# served by ~250ms after the Pico's boot whatever happens (RD5 high from 0)
+run "$NEW" ras expect-pass "$NEWMAP" clockstart=150 readyby=300 rd5by=1
+run "$NEW" ras expect-pass "$NEWMAP" clockstart=2000 readyonly readyby=300 rd5by=1
 if [ -f flashfs.img ]; then
 	echo "### the menu's first commands against a real flash file system (tests/run_tests.sh builds flashfs.img)"
 	run "$NEW" ras expect-pass "$NEWMAP" fs=flashfs.img dirtest=3:ALPHA.CAR
@@ -46,8 +51,12 @@ run "$NEW" ras expect-pass "$NEWMAP" engine=emulate_atr400 period="$PAL"
 run "$NEW" ras expect-pass "$NEWMAP" engine=emulate_atr400 tads=200
 if [ -f "$OLD" ]; then
 	echo "### upstream firmware (control: should fail on the 400/800 bus, pass on XL)"
-	run "$OLD" ras expect-fail
-	run "$OLD" xl expect-pass
+	# checked against upstream's own menu ROM: this fork's has changed since
+	UPROM="$(mktemp)"
+	git show "fb0b361:source/Pico VSCode Project/a8_pico_cart/rom.h" > "$UPROM"
+	run "$OLD" ras expect-fail "" rom="$UPROM"
+	run "$OLD" xl expect-pass "" rom="$UPROM"
+	rm -f "$UPROM"
 fi
 echo "$fails unexpected result(s)"
 exit $fails
