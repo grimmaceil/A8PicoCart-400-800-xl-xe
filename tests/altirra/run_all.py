@@ -85,6 +85,8 @@ def check_testdisk(r, fmt, mem):
     if r['state'] != 'done' or res is None:
         return ['did not finish (%s)' % r['state']]
     p = []
+    if r['missed']:
+        p.append('%d D1: commands went to the real SIO bus, past the trap' % r['missed'])
     want = lambda what, got, exp: p.append('%s: $%02X, want $%02X' % (what, got, exp)) if got != exp else None
     if bytes(res[0:3]) != b'ATR':
         p.append('pass 1 did not finish')
@@ -111,10 +113,14 @@ def check_testdisk(r, fmt, mem):
 
 
 def check_game(r):
-    if r['state'] not in ('done', 'frames'):
+    if r['state'] not in ('done', 'frames', 'timeout (wall clock)'):
         return ['did not run to the end (%s) %s' % (r['state'], r.get('dialogs', ''))]
+    # (a program that turns the VBI off never reaches the frame count: the
+    # wall clock stops it, and the screenshot shows what it was doing)
     if not r['commands']:
         return ['no D1: commands reached the cartridge']
+    if r['missed']:
+        return ['%d D1: commands went to the real SIO bus, past the trap' % r['missed']]
     bad = [c for c in r['commands'] if c[2] != 1]
     if bad:
         return ['%d of %d D1: commands failed, first: cmd $%02X sector %d -> $%02X'

@@ -84,9 +84,9 @@ def run(rom, osrom, ostype, atr, mem='48K', pal=False, done=None, frames=3000, t
     if os.path.exists(lab):
         for line in open(lab):
             parts = line.split()
-            if len(parts) == 3 and parts[2] == 'ATRIRQ.HOOKED':
+            if len(parts) == 3 and parts[2] in ('ATRIRQ.HOOKED', 'ATRTRAP.HOOKED'):
                 hooked = int(parts[1], 16)
-            if len(parts) == 3 and parts[2] == 'ATRIRQ.DONE':
+            if len(parts) == 3 and parts[2] in ('ATRIRQ.DONE', 'ATRTRAP.DONE'):
                 trapdone = int(parts[1], 16)
     shutil.copy(rom, os.path.join(d, 'a8pc.rom'))
     shutil.copy(atr, os.path.join(d, 'disk.atr'))
@@ -125,6 +125,9 @@ def run(rom, osrom, ostype, atr, mem='48K', pal=False, done=None, frames=3000, t
             # one pair per D1: command: "cmd aux" when it reaches the cartridge, then the status
             f.write('bp -n $%04X "? db($23b)*65536+dw($23c)"\n' % hooked)
             f.write('bp -n $%04X "? db($30)+$A8000"\n' % trapdone)
+        # SIO's own exit ($EA0D in OS rev. A and B; the trap leaves another
+        # way) after a D1: command frame: the trap missed it
+        f.write('bx -n "pc=$EA0D and db($23A)=$31" ".echo A8PC_REAL_SIO_D1"\n')
         if done is not None:
             f.write('bp $%04X "%s"\n' % (done, finish % flag_done))
         f.write('bx "pc=$%04X and @frame>=%d" "%s"\n' % (nmi, frames, finish % flag_frames))
@@ -168,7 +171,7 @@ def run(rom, osrom, ostype, atr, mem='48K', pal=False, done=None, frames=3000, t
     finally:
         time.sleep(0.5)
         if p.poll() is None:
-            if shot and state in ('done', 'frames'):
+            if shot and state in ('done', 'frames', 'timeout (wall clock)'):
                 powershell('altirra_shot.ps1', '-ProcessId', str(p.pid), '-Out', shot)
             p.kill()
             p.wait()
@@ -178,6 +181,7 @@ def run(rom, osrom, ostype, atr, mem='48K', pal=False, done=None, frames=3000, t
         'res': open(res, 'rb').read() if os.path.exists(res) else None,
         'mem': open(mem_dump, 'rb').read() if os.path.exists(mem_dump) else None,
         'commands': parse_trace(txt),
+        'missed': sum(line.strip() == 'A8PC_REAL_SIO_D1' for line in txt.splitlines()),	# D1: commands that went to the real SIO bus
     }
     return out
 
