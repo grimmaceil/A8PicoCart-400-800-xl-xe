@@ -70,7 +70,7 @@ if (mapPath) {
 }
 const readRam32 = (addr) => mcu.sramView.getUint32(addr - 0x20000000, true);
 const symbolAt = (name) => {
-	const m = readFileSync(mapPath, 'utf8').match(new RegExp(`^\\s+0x([0-9a-f]+)\\s+${name}\\s*$`, 'm'));
+	const m = readFileSync(mapPath, 'utf8').match(new RegExp(`^\\s+0x([0-9a-f]+)\\s+${name}(\\s*=.*)?\\s*$`, 'm'));
 	if (!m) throw new Error(`symbol ${name} not in ${mapPath}`);
 	return parseInt(m[1], 16);
 };
@@ -192,7 +192,15 @@ const garbage = (k, t) => {
 const selects = (c) => ((c.region === 'cctl' ? 0 : 1) << CCTL) | ((c.region === 's4' ? 0 : 1) << S4) | ((c.region === 's5' ? 0 : 1) << S5) | (c.rw << RW);
 const SELECT_MASK = (1 << CCTL) | (1 << S4) | (1 << S5) | (1 << RW);
 
+// clockstart=ms: pin S held high (Atari clock not running yet) until then;
+// wobble=ms: then that long at 1.6x the bus period (oscillator settling)
+const CLOCK_START = optNum('clockstart', 0) * 1e6, WOBBLE = optNum('wobble', 0) * 1e6;
 function busInputs(t) {
+	if (t < CLOCK_START) return ((0x0600 & ADDR_MASK) | selects(idle(0)) | (1 << PIN_S)) >>> 0;
+	if (t < CLOCK_START + WOBBLE) {
+		const ph = (t - CLOCK_START) % (T * 1.6);
+		return ((0x0600 & ADDR_MASK) | selects(idle(0)) | ((mode === 'xl' ? ph >= T * 0.8 : !(ph >= RAS_GATE && ph < RAS_GATE + RAS_LOW)) ? 1 << PIN_S : 0)) >>> 0;
+	}
 	const k = Math.floor(t / T), ph = t - k * T;
 	const cur = cycleAt(k), prev = cycleAt(k - 1);
 	let v;
@@ -246,7 +254,10 @@ while (sim.clock.nanos < maxNanos) {
 		kStart = Math.floor(t / T) + 20;
 		nextCheck = { k: kStart, stage: 0 };
 		if (engine) {
-			// the menu loop is running, so the deferred RAM code has been copied
+			// the firmware copies .ram_deferred at the menu's first command, which
+			// this test skips: do that copy here
+			const dStart = symbolAt('__ram_deferred_start__'), dEnd = symbolAt('__ram_deferred_end__'), dSrc = symbolAt('__ram_deferred_source__');
+			mcu.sram.set(mcu.flash.subarray(dSrc - 0x10000000, dSrc - 0x10000000 + (dEnd - dStart)), dStart - 0x20000000);
 			const base = symbolAt('cart_ram') - 0x20000000;
 			for (let i = 0; i < 131072; i++) mcu.sram[base + i] = PAT(i);
 			const ras = readRam32(symbolAt('ras_mode')) & 0xff;

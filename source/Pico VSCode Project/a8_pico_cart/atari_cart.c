@@ -744,24 +744,60 @@ void emulate_cartridge(int cartType) {
 
 /*
  Measure pin S (PHI2 on XL/XE, RASTIME on a stock 400/800): average low time
- and period over 256 bus cycles (~0.15ms), in core clock cycles, timed with
- SysTick, plus the shortest and longest of each (a short minimum low would mean
- glitches on pin S). Leaves ras_mode false (the original XL/XE timing) if pin S
- isn't toggling.
-*/
-#define MEASURE_CYCLES	256
-#define MEASURE_TIMEOUT	2000000		// polls, ~56ms at 250MHz
-uint32_t measured_s_low_min, measured_s_low_max, measured_s_period_min, measured_s_period_max;
+ and period over MEASURE_CYCLES bus cycles, in core clock cycles, timed with
+ SysTick, plus the shortest and longest low time (a short minimum would mean
+ glitches on pin S).
 
-// Wait for pin S to reach a level; *t = SysTick then. Inlined, so a fall can
+ At power-on the Atari's clock may still be starting (the 800's 3.58MHz
+ oscillator runs off its +12V rail) while the Pico, which now boots in a few
+ ms, is already measuring. So measure_bus_timing() repeats the measurement
+ until two in a row agree and the period is plausible, for up to ~0.5s,
+ rather than falling back to XL/XE timing on the first odd reading.
+*/
+#define MEASURE_CYCLES		128		// ~72us per attempt
+#define MEASURE_TIMEOUT		2000000	// polls, ~56ms at 250MHz
+#define MEASURE_MAX_TRIES	2000	// ~0.15s of clean attempts, more if pin S stalls
+uint32_t measured_s_low_min, measured_s_low_max, measured_tries, measured_at_ms;
+
+typedef struct { uint32_t low, period, low_min, low_max; } pin_s_timing_t;
+
+// Wait for pin S to reach a level; t = SysTick then. Inlined, so a fall can
 // be followed straight away by polling for the rise: RASTIME is low for only
 // ~25 cycles, and work done in between would make it look longer.
 #define WAIT_PIN_S(level, t) ({ 	uint32_t _n = MEASURE_TIMEOUT; 	while (_n && (((gpio_get_all() & PHI2_GPIO_MASK) != 0) != (level))) _n--; 	(t) = systick_hw->cvr; 	_n != 0; })
 
+static bool __not_in_flash_func(measure_pin_s)(pin_s_timing_t *m)
+{
+	uint32_t t_rise, t_fall, t_prev_fall, low = 0, period = 0;
+	uint32_t low_min = ~0u, low_max = 0;
+	bool ok = WAIT_PIN_S(true, t_rise) && WAIT_PIN_S(false, t_prev_fall);
+	for (int i = 0; ok && i < MEASURE_CYCLES; i++) {
+		// pin S low: only poll for the rise
+		ok = WAIT_PIN_S(true, t_rise);
+		if (!ok) break;
+		// pin S high (most of the cycle): book the low just ended
+		uint32_t l = (t_prev_fall - t_rise) & SYSTICK_MASK;
+		low += l;
+		if (l < low_min) low_min = l;
+		if (l > low_max) low_max = l;
+		ok = WAIT_PIN_S(false, t_fall);
+		period += (t_prev_fall - t_fall) & SYSTICK_MASK;
+		t_prev_fall = t_fall;
+	}
+	if (!ok) return false;
+	m->low = low / MEASURE_CYCLES;
+	m->period = period / MEASURE_CYCLES;
+	m->low_min = low_min;
+	m->low_max = low_max;
+	return true;
+}
+
+static bool close_to(uint32_t a, uint32_t b, uint32_t d) { return a + d >= b && b + d >= a; }
+
 void __not_in_flash_func(measure_bus_timing)()
 {
-	uint32_t t_rise, t_fall, t_prev_fall, low = 0, period = 0, p = 0;
-	uint32_t low_min = ~0u, low_max = 0, period_min = ~0u, period_max = 0;
+	pin_s_timing_t prev = {0}, cur = {0};
+	bool have_prev = false, stable = false;
 	uint32_t irq = save_and_disable_interrupts();
 	// SysTick: 24-bit down counter on the core clock, no interrupt
 	systick_hw->csr = 0;
@@ -769,37 +805,24 @@ void __not_in_flash_func(measure_bus_timing)()
 	systick_hw->cvr = 0;
 	systick_hw->csr = 0x5;	// ENABLE | CLKSOURCE=processor
 
-	bool ok = WAIT_PIN_S(true, t_rise) && WAIT_PIN_S(false, t_prev_fall);
-	for (int i = 0; ok && i <= MEASURE_CYCLES; i++) {
-		// pin S low: only poll for the rise
-		ok = WAIT_PIN_S(true, t_rise);
-		if (!ok) break;
-		// pin S high (most of the cycle): book the low just ended and the
-		// previous period
-		uint32_t l = (t_prev_fall - t_rise) & SYSTICK_MASK;
-		low += l;
-		if (l < low_min) low_min = l;
-		if (l > low_max) low_max = l;
-		if (i > 0) {
-			period += p;
-			if (p < period_min) period_min = p;
-			if (p > period_max) period_max = p;
-		}
-		if (i == MEASURE_CYCLES) break;
-		ok = WAIT_PIN_S(false, t_fall);
-		p = (t_prev_fall - t_fall) & SYSTICK_MASK;
-		t_prev_fall = t_fall;
+	uint32_t tries = 0;
+	while (tries < MEASURE_MAX_TRIES && !stable) {
+		tries++;
+		if (!measure_pin_s(&cur)) { have_prev = false; continue; }
+		bool plausible = cur.period >= BUS_PERIOD_MIN_CYCLES && cur.period <= BUS_PERIOD_MAX_CYCLES;
+		stable = plausible && have_prev && close_to(cur.period, prev.period, 2) && close_to(cur.low, prev.low, 3);
+		prev = cur;
+		have_prev = plausible;
 	}
 	restore_interrupts(irq);
 
-	if (ok) {
-		// MEASURE_CYCLES + 1 lows, MEASURE_CYCLES periods
-		measured_s_low = low / (MEASURE_CYCLES + 1);
-		measured_s_period = period / MEASURE_CYCLES;
-		measured_s_low_min = low_min;
-		measured_s_low_max = low_max;
-		measured_s_period_min = period_min;
-		measured_s_period_max = period_max;
+	measured_tries = tries;
+	measured_at_ms = to_ms_since_boot(get_absolute_time());
+	if (have_prev) {
+		measured_s_low = prev.low;
+		measured_s_period = prev.period;
+		measured_s_low_min = prev.low_min;
+		measured_s_low_max = prev.low_max;
 	}
 	bus_timing_t t = bus_timing_classify(measured_s_low, measured_s_period);
 	ras_mode = t.ras_mode;
@@ -809,9 +832,11 @@ void __not_in_flash_func(measure_bus_timing)()
 /*
  Test builds: show the bus mode and the pin S measurement on the menu's credits
  line, in the blank space before "Electrotrains 2023", e.g.
-     R24/22-26 139/138-141
+     R25/24-31 139 a2 t5
  R = 400/800 (RASTIME) timing, X = XL/XE (PHI2) timing; then pin S low time
- average/min-max and period average/min-max, in 4ns core clock cycles.
+ average/min-max and period, in 4ns core clock cycles; aN = measurements it
+ took to get two that agree (1 = the Atari's clock was steady at once); tN =
+ ms from the Pico's clocks starting to the menu being served.
 */
 #ifndef SHOW_BUS_TIMING_IN_MENU
 #define SHOW_BUS_TIMING_IN_MENU 1
@@ -827,9 +852,9 @@ static void show_bus_timing_in_menu(void)
 	static const char credit[] = "Electrotrains 2023";
 	const size_t gap = 22, len = sizeof(credit) - 1;
 	char text[22];
-	int n = snprintf(text, sizeof text, "%c%lu/%lu-%lu %lu/%lu-%lu", ras_mode ? 'R' : 'X',
+	int n = snprintf(text, sizeof text, "%c%lu/%lu-%lu %lu a%lu t%lu", ras_mode ? 'R' : 'X',
 		(unsigned long)measured_s_low, (unsigned long)measured_s_low_min, (unsigned long)measured_s_low_max,
-		(unsigned long)measured_s_period, (unsigned long)measured_s_period_min, (unsigned long)measured_s_period_max);
+		(unsigned long)measured_s_period, (unsigned long)measured_tries, (unsigned long)measured_at_ms);
 	if (n > (int)sizeof(text) - 1) n = sizeof(text) - 1;
 	for (size_t i = gap; i + len <= sizeof(boot_rom); i++) {
 		size_t j = 0;
@@ -861,8 +886,6 @@ void __not_in_flash_func(atari_cart_main)()
 	// RAM that crt0 left alone to get here sooner (see "Power-on" above)
 	_Static_assert(sizeof(A8PicoCart_rom) == sizeof(boot_rom), "rom.h must be an 8K ROM");
 	memcpy(boot_rom, A8PicoCart_rom, sizeof(boot_rom));
-	memcpy(__ram_deferred_start__, __ram_deferred_source__, __ram_deferred_end__ - __ram_deferred_start__);
-	memset(cart_ram, 0, sizeof(cart_ram));
 
 	// XL/XE PHI2 or 400/800 RASTIME on cartridge pin S?
 	measure_bus_timing();
@@ -873,8 +896,18 @@ void __not_in_flash_func(atari_cart_main)()
 	char curPath[256] = "";
 	char path[256];
 
+	bool ram_ready = false;
     while (1) {
         int cmd = CALL_ENGINE(emulate_boot_rom, atrMode);
+
+		// The rest of the RAM set-up waits for the menu's first command, so
+		// the menu ROM is served as early as possible after power-on. The
+		// Atari is polling $D500 meanwhile; no deferred code runs before this.
+		if (!ram_ready) {
+			memcpy(__ram_deferred_start__, __ram_deferred_source__, __ram_deferred_end__ - __ram_deferred_start__);
+			memset(cart_ram, 0, sizeof(cart_ram));
+			ram_ready = true;
+		}
 
         // OPEN ITEM n
         if (cmd == CART_CMD_OPEN_ITEM) 
