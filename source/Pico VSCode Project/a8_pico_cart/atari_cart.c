@@ -27,6 +27,9 @@
  *   than PHI2: measures pin S at start-up and, on a 400/800, times each bus
  *   cycle from PHI2's falling edge instead (bus_timing.h, cart_engines.h).
  *   XL/XE timing and code are unchanged.
+ * - Boots ATR files on a 400/800 ("400/800 ATR mode" below, atr_sio.c,
+ *   docs/atr-400-800.md): the boot ROM traps the ROM OS's SIO routine for
+ *   D1:, core 1 serves the bus and core 0 the ATR file.
  */
 
 #include <stdio.h>
@@ -34,12 +37,15 @@
 #include <stdlib.h>
 
 #include "pico/stdlib.h"
+#include "pico/multicore.h"
 #include "hardware/sync.h"
 #include "hardware/structs/systick.h"
+#include "hardware/structs/bus_ctrl.h"
 
 #include "ff.h"
 #include "fatfs_disk.h"
 #include "bus_timing.h"
+#include "atr_sio.h"
 
 #define ALL_GPIO_MASK   	0x3FFFFFFF
 #define ADDR_GPIO_MASK  	0x00001FFF
@@ -120,6 +126,7 @@ char errorBuf[40];
 #define CART_CMD_READ_ATR_SECTOR	0x21
 #define CART_CMD_WRITE_ATR_SECTOR	0x22
 #define CART_CMD_ATR_HEADER			0x23
+#define CART_CMD_MOUNT_ATR_400		0x24	// 400/800: mount the selected ATR for the SIO trap
 #define CART_CMD_RESET_FLASH		0xF0
 #define CART_CMD_NO_CART			0xFE
 #define CART_CMD_ACTIVATE_CART  	0xFF
@@ -158,6 +165,7 @@ char errorBuf[40];
 #define CART_TYPE_2K				31  // 2k
 #define CART_TYPE_PHOENIX_8K		32	// 8k
 #define CART_TYPE_BLIZZARD_4K		33	// 4k
+#define CART_TYPE_ATR_400			253	// ATR mounted for the 400/800 ATR mode
 #define CART_TYPE_ATR				254
 #define CART_TYPE_XEX				255
 
@@ -596,6 +604,41 @@ cleanup:
  Results of the command are in $D501-$D5DF
 */
 
+/*
+ 400/800 ATR mode
+ ----------------
+ A 400/800 can't take the patched OS the XL/XE ATR mode copies into the RAM
+ under the OS ROM. Instead the boot ROM traps the ROM OS's own SIO routine
+ for D1: (A8PicoCart.asm, "400/800 ATR MODE"; docs/atr-400-800.md). Its trap
+ code runs in the CCTL window, so here the window must stay served while the
+ ATR file is read or written, which takes the flash file system tens of
+ microseconds to many milliseconds: core 1 serves the bus (emulate_atr400 in
+ cart_engines.h) and core 0 does the disk commands (atr400_run, atr_sio.c).
+
+ The window, $D5xx (keep in step with AW_* in A8PicoCart.asm):
+   $00-$EF  the trap's code, copied from the boot ROM at $1E00
+   $F0-$F7  bytes the 6502 writes and reads back (saved vectors, command frame)
+   $F8      AW_DATA: the sector buffer, moving on one byte per read or write
+   $F9      AW_GO: a write starts the command in $F4-$F7; reads give 0 until
+            it's done, then the SIO status
+   $FA      AW_SHOW: write 1/0: the boot ROM visible at $A000 (RD5) or not
+   $FB      AW_REWIND: write: AW_DATA back to the first byte
+   $FC-$FF  'A8PC'
+*/
+#define ATR_WIN_ROM_OFFSET	0x1E00
+#define AW_REGS			0xF0	// first register; writes below it are ignored
+#define AW_CFB			0xF4
+#define AW_DATA			0xF8
+#define AW_GO			0xF9
+#define AW_SHOW			0xFA
+#define AW_REWIND		0xFB
+#define AW_SIG			0xFC
+#define ATR_BUF_SIZE	1024	// a power of two, >= 512 (atr_sio_command)
+
+uint8_t atr_win[256];
+uint8_t atr_buf[ATR_BUF_SIZE];
+volatile uint32_t atr_go_seq;	// core 1 counts AW_GO writes; core 0 answers the latest
+
 /* ---- Pass 1, XL/XE: pin S is PHI2. Exactly the original loops. ---- */
 #define ENGINE(name)				name
 #define BUS_CYCLE_VARS
@@ -878,6 +921,90 @@ static void show_bus_timing_in_menu(void)
 	}
 }
 
+/* 400/800 ATR mode (see above) */
+
+static int atr400_read_page(void *ctx, uint32_t sector, uint8_t page, uint8_t *buf)
+{
+	(void)ctx;
+	return read_atr_sector(sector, page, buf);
+}
+
+static int atr400_write_page(void *ctx, uint32_t sector, uint8_t page, const uint8_t *buf)
+{
+	(void)ctx;
+	return write_atr_sector(sector, page, (uint8_t *)buf);
+}
+
+static int atr400_format(void *ctx)
+{
+	(void)ctx;
+	static const uint8_t zero[512];
+	MountedATR *m = &mountedATRs[0];
+	UINT bw;
+	if (f_lseek(&m->fil, ATR_HEADER_SIZE) != FR_OK)
+		return 1;
+	for (int left = m->filesize - ATR_HEADER_SIZE; left > 0; left -= sizeof(zero)) {
+		UINT n = left < (int)sizeof(zero) ? (UINT)left : sizeof(zero);
+		if (f_write(&m->fil, zero, n, &bw) != FR_OK || bw != n)
+			return 1;
+	}
+	return f_sync(&m->fil) != FR_OK;
+}
+
+// The boot ROM holds the window's code (A8PicoCart.asm, AtrWin) and marks it
+bool atr400_rom_ok(void)
+{
+	return memcmp(&boot_rom[ATR_WIN_ROM_OFFSET + AW_SIG], "A8PC", 4) == 0;
+}
+
+// core 1: the bus, forever. In RAM, like all it calls: core 0 writes flash.
+static void __ram_deferred_func(atr400_core1)(void)
+{
+	// SysTick is per core; the 400/800 bus loop times bus cycles with it
+	systick_hw->csr = 0;
+	systick_hw->rvr = SYSTICK_MASK;
+	systick_hw->cvr = 0;
+	systick_hw->csr = 0x5;	// ENABLE | CLKSOURCE=processor
+	CALL_ENGINE(emulate_atr400);
+}
+
+// core 0: start core 1 on the bus, then do the disk commands. Never returns.
+void atr400_run(void)
+{
+	MountedATR *m = &mountedATRs[0];
+	atr_disk_t disk = {
+		.sector_size = m->atrHeader.secSize,
+		.num_sectors = atr_num_sectors(m->atrHeader.secSize, m->filesize - ATR_HEADER_SIZE),
+		.read_only = false,
+		.read_page = atr400_read_page,
+		.write_page = atr400_write_page,
+		.format = atr400_format,
+		.ctx = NULL,
+	};
+	memcpy(atr_win, &boot_rom[ATR_WIN_ROM_OFFSET], sizeof(atr_win));
+	atr_win[AW_GO] = 0;
+	uint32_t done_seq = atr_go_seq;
+
+	// core 1 wins RAM bank conflicts with core 0's file system work
+	bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC1_BITS;
+	multicore_launch_core1(atr400_core1);
+
+	while (1) {
+		uint32_t seq = atr_go_seq;
+		if (seq == done_seq) {
+			__wfe();
+			continue;
+		}
+		uint8_t cfb[4];
+		memcpy(cfb, &atr_win[AW_CFB], sizeof(cfb));
+		uint8_t status = atr_sio_command(&disk, cfb, atr_buf);
+		done_seq = seq;
+		__dmb();	// the buffer before the status
+		if (atr_go_seq == seq)	// (else a newer command, after a RESET: answer that)
+			atr_win[AW_GO] = status;
+	}
+}
+
 void __not_in_flash_func(atari_cart_main)()
 {
     gpio_init_mask(ALL_GPIO_MASK);
@@ -939,15 +1066,9 @@ void __not_in_flash_func(atari_cart_main)()
 					strcpy(path, curPath); // file in current directory
 				strcat(path, "/");
 				strcat(path, entry[n].filename);
-				if (strcasecmp(get_filename_ext(entry[n].filename), "ATR")==0 && ras_mode)
-				{	// ATR mode loads a patched OS into the RAM under the OS ROM,
-					// which a 400/800 doesn't have
-					cartType = CART_TYPE_NONE;
-					cart_d5xx[0x01] = 4;	// error
-					strcpy((char*)&cart_d5xx[0x02], "ATR needs an XL/XE computer");
-				}
-				else if (strcasecmp(get_filename_ext(entry[n].filename), "ATR")==0)
-				{	// ATR
+				if (strcasecmp(get_filename_ext(entry[n].filename), "ATR")==0)
+				{	// ATR: the menu then loads the patched OS (XL/XE) or, if
+					// there's no RAM under the OS ROM, sends CART_CMD_MOUNT_ATR_400
 					cart_d5xx[0x01] = 3;	// ATR
 					cartType = CART_TYPE_ATR;
 				}
@@ -1059,6 +1180,23 @@ void __not_in_flash_func(atari_cart_main)()
 				cart_d5xx[0x01] = 0;
 			}
 		}
+		// MOUNT ATR FOR THE 400/800 ATR MODE (activated by CART_CMD_ACTIVATE_CART)
+		else if (cmd == CART_CMD_MOUNT_ATR_400)
+		{
+			int ret = 4;
+			if (cartType == CART_TYPE_ATR && atr400_rom_ok()) {
+				doneFatFsInit = 0;	// the menu's directory reads unmount the volume
+				ret = mount_atr(path);
+			}
+			if (ret == 0) {
+				cartType = CART_TYPE_ATR_400;
+				cart_d5xx[0x01] = 0;
+			}
+			else {
+				cart_d5xx[0x01] = 1;	// error
+				strcpy((char*)&cart_d5xx[0x02], ret == 3 ? "Bad ATR file" : ret == 4 ? "No 400/800 ATR code in ROM" : "Can't open ATR file");
+			}
+		}
 		// RESET FLASH FS (when boot with joystick 0 fire pressed)
 		else if (cmd == CART_CMD_RESET_FLASH)
 			create_fatfs_disk();
@@ -1075,6 +1213,8 @@ void __not_in_flash_func(atari_cart_main)()
 					memcpy(&cart_d5xx[0x02], &mountedATRs[0].atrHeader, 16);
 				cart_d5xx[0x01] = ret;
 			}
+			else if (cartType == CART_TYPE_ATR_400)
+				atr400_run();
 			else
 				emulate_cartridge(cartType);
 		}
