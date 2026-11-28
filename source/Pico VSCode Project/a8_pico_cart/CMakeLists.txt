@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.13)
 # note: this must happen before project()
 include(pico_sdk_import.cmake)
 
-project(a8_pico_cart)
+project(a8_pico_cart C CXX ASM)
 
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_SOURCE_DIR}) 
 set(PICO_BOARD myboard)
@@ -18,6 +18,10 @@ add_executable(a8_pico_cart)
 target_compile_definitions(a8_pico_cart PRIVATE
     PICO_FLASH_SIZE_BYTES=16777216
 )
+
+# boot2_a8picocart.S = SDK boot2_w25q080 + ring oscillator /2 for a faster power-on
+pico_define_boot_stage2(a8_boot2 ${CMAKE_CURRENT_SOURCE_DIR}/boot2_a8picocart.S)
+pico_set_boot_stage2(a8_pico_cart a8_boot2)
 
 # memmap_custom.ld = SDK default + .ram_deferred (RAM code copied after start-up, see atari_cart.c)
 pico_set_linker_script(a8_pico_cart ${CMAKE_CURRENT_SOURCE_DIR}/memmap_custom.ld)
