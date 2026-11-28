@@ -41,16 +41,25 @@ writes, and answers the menu's `$D5DF` command handshake.
   real flash file system (`fs=sim/flashfs.img dirtest=N:NAME`; the image is
   built by `run_tests.sh` with `mkflashfs.c`, from the repo's own FatFs)
 - the 800's slower CCTL decode (`cctl=ns`) and an Atari clock that starts
-  late or settles (`clockstart=ms`, `wobble=ms`)
+  late or settles (`clockstart=ms`, `wobble=ms`), or never starts
+- power-up: RD5 rises first thing in `main()` (`rd5by=ms`) and stays high
+  until the menu is served (`readyby=ms`), even with no Atari clock
+  (`readyonly`: stop there)
+
+Each run's script starts once the menu loop has started (`cart_d5xx[0]` =
+$11, found through the map file); without a map file (the upstream
+control), once RD5 goes high.
 
 Needs Node 18+. The first run installs rp2040js and downloads the RP2040 B1
 bootrom data from the rp2040js repository (`sim/bootrom.ts`, not committed).
 Put an upstream build at `build/baseline/a8_pico_cart.uf2` to include the
-upstream control. `node sim/bus_sim.mjs <uf2> <xl|ras> <expect-pass|expect-fail>
-<map>` also takes `tads=` (address settle, ns), `td=` (RASTIME low, ns),
-`period=`, `setup=` (when data must be on the bus), `cctl=`, `clockstart=`,
-`wobble=`, `fs=`, `dirtest=`, `engine=NAME[:arg]` and `fn=` to probe margins
-and reproduce problems.
+upstream control (checked against upstream's own `rom.h`, from git).
+`node sim/bus_sim.mjs <uf2> <xl|ras> <expect-pass|expect-fail> <map>` also
+takes `tads=` (address settle, ns), `td=` (RASTIME low, ns), `period=`,
+`setup=` (when data must be on the bus), `cctl=`, `clockstart=`, `wobble=`,
+`readyby=`, `rd5by=`, `readyonly`, `maxms=` (simulated time limit), `rom=`
+(another `rom.h`), `fs=`, `dirtest=`, `engine=NAME[:arg]` and `fn=` to probe
+margins and reproduce problems.
 
 What the simulation can't do: rp2040js isn't cycle-exact and models no
 analogue effects or flash timing; it can't emulate flash writes (so no
@@ -68,6 +77,14 @@ The emulator is instruction-accurate, not cycle-exact, and doesn't model the
 analogue side (bus capacitance, buffer delays beyond the fixed setup
 allowance), so a pass here is evidence, not proof: the real test is an
 Atari 400 or 800.
+
+## XL/XE unchanged: `xl_identity.sh`
+
+WSL/Linux, after `./build.sh`. Builds upstream (`fb0b361`) once into
+`~/a8pc-upstream-build` and compares every bus loop upstream has
+(`emulate_*`, `feed_XEX_loader`) with this build, instruction by instruction,
+with addresses normalised. `emulate_microcalc` is the one expected
+difference (no `% 5`, see docs/400-800-PORT.md).
 
 ## Static timing: `critical_path.py`
 
