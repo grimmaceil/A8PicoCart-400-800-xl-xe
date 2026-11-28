@@ -48,6 +48,13 @@
 // falls, the same as the XL/XE code.
 #define BUS_SAMPLE_LEAD_CYCLES	25
 
+// If no select line (S4, S5, CCTL) is active at the sample, RAS mode keeps
+// sampling for up to this many more cycles (to ~70ns after PHI2 rises) for
+// one that settles late: on the 800, CCTL passes through one more decoder
+// than S4/S5. A read found that late is still answered within the 6502's
+// data setup time.
+#define BUS_SAMPLE_LATE_CYCLES	30
+
 // ...but never sooner than this after pin S rises again: the emulation loops
 // need pin S high at the sample to find the end of the bus cycle
 #define BUS_SAMPLE_AFTER_RISE_CYCLES	8

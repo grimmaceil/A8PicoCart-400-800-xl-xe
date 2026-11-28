@@ -614,16 +614,27 @@ cleanup:
 
 #define BUS_CYCLE_VARS \
 	const uint32_t ras_delay = ras_sample_delay; \
+	const uint32_t ras_late = ras_sample_delay + BUS_SAMPLE_LATE_CYCLES; \
 	bool fell = false;		/* this cycle's PHI2 fall already seen */ \
 	uint32_t t_fall = 0;	/* SysTick at that fall */
 
 // Wait for PHI2 to fall (unless this cycle's handler already saw it), then
-// for ras_delay more core cycles, just before PHI2 rises, with the bus valid.
+// for ras_delay more core cycles, just before PHI2 rises, with the address
+// valid. S4/S5 (74LS42 on the motherboard) are valid by then too, but CCTL
+// comes through one more decoder on the 800's personality board (74LS138 after
+// the 74LS42's S6) and can settle later: a missed $D5DF write leaves the menu
+// waiting for $D500 = $11 for ever. So while no select is active, keep
+// sampling until ras_late (~70ns after PHI2 rises, still in time to answer a
+// read) and act on the first one that appears.
+#define BUS_SELECT_MASK	(CCTL_GPIO_MASK | S4_GPIO_MASK | S5_GPIO_MASK)
 #define WAIT_PHI2_HIGH(pins) do { \
 	if (!fell) { while (gpio_get_all() & PHI2_GPIO_MASK) ; t_fall = systick_hw->cvr; } \
 	fell = false; \
 	while (((t_fall - systick_hw->cvr) & SYSTICK_MASK) < ras_delay) ;	/* SysTick counts down */ \
 	pins = gpio_get_all(); \
+	if (__builtin_expect((pins & BUS_SELECT_MASK) == BUS_SELECT_MASK, 0)) \
+		while (((pins = gpio_get_all()) & BUS_SELECT_MASK) == BUS_SELECT_MASK && \
+		       ((t_fall - systick_hw->cvr) & SYSTICK_MASK) < ras_late) ; \
 } while (0)
 
 // Pin S is low for only ~100ns, so if this cycle's fall was already seen

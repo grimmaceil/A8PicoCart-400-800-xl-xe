@@ -35,7 +35,8 @@ const optNum = (name, def) => {
 const T = optNum('period', 1e9 / 1789773);	// NTSC bus cycle, 558.7ns (PAL 564)
 const HALF = T / 2;
 const T_AH = 20;		// address hold after PHI2 falls
-const T_ADS = optNum('tads', 140);	// address (and decoded S4/S5/CCTL) valid after PHI2 falls
+const T_ADS = optNum('tads', 140);
+const CCTL_LATE = optNum('cctl', 0);	// extra ns before CCTL is valid	// address (and decoded S4/S5/CCTL) valid after PHI2 falls
 const T_MDS = 100;		// CPU write data valid after PHI2 rises
 const T_HW = 20;		// CPU write data hold after PHI2 falls
 const RAS_GATE = 10;	// RASTIME falls this long after PHI2 falls
@@ -58,6 +59,9 @@ for (let off = 0; off + 512 <= uf2.length; off += 512) {
 	mcu.flash.set(uf2.subarray(off + 32, off + 32 + size), target - 0x10000000);
 }
 mcu.core.PC = 0x10000000;
+// fs=<image>: a flash file system (tests/mkflashfs.c) at HW_FLASH_STORAGE_BASE
+const fsOpt = opts.find((x) => x.startsWith('fs='));
+if (fsOpt) mcu.flash.set(readFileSync(fsOpt.slice(3)), 1024 * 1024);
 
 // optional: firmware globals from the map file, for the report
 const symbols = {};
@@ -159,8 +163,33 @@ if (engineOpt) {
 	} else throw new Error(`no model for ${name}`);
 }
 
+/*
+ dirtest=N:NAME — with fs=, do what the menu does first: READ_CUR_DIR ($01),
+ poll $D500 for $11, check status 0 and N entries, then GET_DIR_ENTRY 0 ($02)
+ and check the first (sorted) name. Each command's polls are a separate group.
+*/
+const dirOpt = opts.find((x) => x.startsWith('dirtest='));
+let pollGroup = 0;
+const command = (cmd, polls = 40000) => {
+	add({ addr: 0xd5df, region: 'cctl', rw: 0, data: cmd });
+	pollGroup++;
+	for (let i = 0; i < polls; i++) add({ addr: 0xd500, region: 'cctl', rw: 1, poll: 0x11, group: pollGroup });
+};
+if (dirOpt && !engine) {
+	const [count, first] = dirOpt.slice(8).split(':');
+	for (let i = 0; i < 16; i++) cartRead(rnd() & 0x1fff);
+	command(0x01);	// CART_CMD_READ_CUR_DIR
+	add({ addr: 0xd501, region: 'cctl', rw: 1, expect: 0, what: 'READ_CUR_DIR status' });
+	add({ addr: 0xd502, region: 'cctl', rw: 1, expect: Number(count), what: 'READ_CUR_DIR entries' });
+	add({ addr: 0xd500, region: 'cctl', rw: 0, data: 0 });
+	command(0x02, 4000);	// CART_CMD_GET_DIR_ENTRY 0
+	add({ addr: 0xd501, region: 'cctl', rw: 1, expect: 0, what: 'entry 0 is a file' });
+	[...first].forEach((ch, i) => add({ addr: 0xd502 + i, region: 'cctl', rw: 1, expect: ch.charCodeAt(0), what: `entry 0 name[${i}]` }));
+	for (let i = 0; i < 16; i++) cartRead(rnd() & 0x1fff);
+}
+
 // 1. menu ROM reads in a 6502-like stream, with RAM reads and writes between
-if (!engine) {
+if (!engine && !dirOpt) {
 for (let i = 0; i < 64; i++) {
 	cartRead(rnd() & 0x1fff);
 	if (i % 3 === 0) add({ addr: 0x0600 + i, region: 'ram', rw: 0, data: rnd() & 0xff });	// CPU write to RAM
@@ -212,6 +241,10 @@ function busInputs(t) {
 	if (ph < T_AH) v = (prev.addr & ADDR_MASK) | selects(prev);
 	else if (ph < T_ADS) v = garbage(k, ph) & (ADDR_MASK | SELECT_MASK);
 	else v = (cur.addr & ADDR_MASK) | selects(cur);
+	// cctl=ns: CCTL settles this much later than the address (on the 800 it
+	// comes through the personality board's 74LS138 after the 74LS42's S6);
+	// until then it reads inactive (high)
+	if (ph >= T_ADS && ph < T_ADS + CCTL_LATE) v |= 1 << CCTL;
 	let data;
 	if (prev.rw === 0 && ph < T_HW) data = prev.data;
 	else if (cur.rw === 0 && ph >= HALF + T_MDS) data = cur.data;
@@ -243,7 +276,7 @@ const driven = () => {
 const results = { readsOk: 0, readsBad: 0, contention: 0, pollAnswered: false, pollBad: 0, pollCycles: 0 };
 const failures = [];
 const fail = (msg) => { if (failures.length < 12) failures.push(msg); };
-const pollState = { done: false, waited: 0 };
+const pollDone = new Set();	// poll groups answered with $11
 
 const END_SLACK = 50;
 let nextCheck = { k: 0, stage: 0 };
@@ -284,9 +317,10 @@ while (sim.clock.nanos < maxNanos) {
 			// while the cart is busy the 6502 reads an undriven bus and polls
 			// again; any value but $11 is fine then (re-entering the menu loop
 			// mid-cycle can leave the previous byte on the pins briefly)
-			if (!pollState.done) {
+			const g = c.group ?? 0;
+			if (!pollDone.has(g)) {
 				results.pollCycles++;
-				if (d.oe === 0xff && d.val === c.poll) { pollState.done = true; results.pollAnswered = true; }
+				if (d.oe === 0xff && d.val === c.poll) { pollDone.add(g); results.pollAnswered = true; }
 			} else if (!(d.oe === 0xff && d.val === c.poll)) { results.pollBad++; fail(`cycle ${k - kStart} poll $d500 after ready: oe ${d.oe.toString(2)} val $${d.val.toString(16)}`); }
 		} else if (c.expect === undefined && c.poll === undefined && stage === 0 && d.oe !== 0) {
 			results.contention++;
@@ -300,6 +334,8 @@ while (sim.clock.nanos < maxNanos) {
 }
 
 const reads = script.filter((c) => c.expect !== undefined).length;
+const groups = new Set(script.filter((c) => c.poll !== undefined).map((c) => c.group ?? 0));
+if ([...groups].some((g) => !pollDone.has(g))) results.pollAnswered = false;
 const ok = readyAt !== null && results.readsBad === 0 && results.contention === 0 && (engine || results.pollAnswered) && results.pollBad === 0 && results.readsOk === 2 * reads;
 const g = (n) => (symbols[n] !== undefined ? readRam32(symbols[n]) : '?');
 console.log(`${uf2Path.split(/[\\/]/).pop()}${engine ? `  ${engine.fn}(${engine.arg})` : ''}  pin S = ${mode === 'xl' ? 'PHI2 (XL/XE)' : `RASTIME (400/800, low ${RAS_LOW}ns)`}  period ${T.toFixed(1)}ns  tADS ${T_ADS}ns`);

@@ -21,6 +21,16 @@ run "$NEW" ras expect-pass "$NEWMAP" period="$PAL"
 run "$NEW" ras expect-pass "$NEWMAP" tads=200
 run "$NEW" xl expect-pass "$NEWMAP"
 run "$NEW" xl expect-pass "$NEWMAP" period="$PAL"
+# CCTL settling late (on the 800 it passes one more decoder than S4/S5)
+run "$NEW" ras expect-pass "$NEWMAP" cctl=120
+# the Atari's clock still settling when the cart measures it
+run "$NEW" ras expect-pass "$NEWMAP" wobble=20
+if [ -f flashfs.img ]; then
+	echo "### the menu's first commands against a real flash file system (tests/run_tests.sh builds flashfs.img)"
+	run "$NEW" ras expect-pass "$NEWMAP" fs=flashfs.img dirtest=3:ALPHA.CAR
+	run "$NEW" ras expect-pass "$NEWMAP" fs=flashfs.img dirtest=3:ALPHA.CAR cctl=120
+	run "$NEW" xl expect-pass "$NEWMAP" fs=flashfs.img dirtest=3:ALPHA.CAR
+fi
 echo "### cartridge emulation loops (white box: cart_ram filled with a pattern)"
 for e in emulate_standard_8k emulate_XEGS_32k:0 emulate_atarimax_128k emulate_megacart:64 feed_XEX_loader; do
 	run "$NEW" ras expect-pass "$NEWMAP" engine=$e

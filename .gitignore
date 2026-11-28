@@ -7,3 +7,4 @@
 
 # agent worktrees
 /.claude/
+/tests/sim/flashfs.img
