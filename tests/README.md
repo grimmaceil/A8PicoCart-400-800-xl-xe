@@ -1,0 +1,48 @@
+# Tests
+
+None of these need an Atari. They check the firmware's bus timing, which is
+what differs between the XL/XE and the 400/800 (see
+`source/Pico VSCode Project/a8_pico_cart/bus_timing.h`).
+
+Build first: `./build.sh` (Linux/WSL, Pico SDK 1.5.1) puts
+`build/a8_pico_cart.uf2` and its `.elf.map` in `build/`.
+
+## Unit tests: `run_tests.sh`
+
+Host `gcc` tests of `bus_timing_classify()`, the rule that tells PHI2 (XL/XE)
+from RASTIME (400/800) on cartridge pin S and picks the bus sample point.
+
+## Bus simulation: `sim/run_all.sh`
+
+Runs the real UF2 in [rp2040js](https://github.com/wokwi/rp2040js) (Wokwi's
+RP2040 emulator, MIT) and drives the cartridge port like an Atari, in
+nanoseconds: PHI2 or RASTIME on pin S; address, S4/S5, CCTL and R/W
+deliberately garbage until 140ns into PHI1; CPU write data from PHI2+100ns.
+Each run checks that the cart drives the right byte from 70ns before PHI2
+falls until 5ns after, never drives the bus on other cycles, captures CCTL
+writes, and answers the menu's `$D5DF` command handshake.
+
+- the menu loop on a 400/800 bus (RASTIME low 70/100/130ns, NTSC and PAL,
+  slow address) and on an XL/XE bus
+- the cartridge loops (standard 8K, XEGS, Atarimax, MegaCart, XEX loader),
+  white box: `cart_ram` is filled with a pattern and the CPU is pointed at
+  the loop
+- controls that must fail: upstream firmware, and the XL/XE loop, on a
+  400/800 bus
+
+Needs Node 18+. The first run installs rp2040js and downloads the RP2040 B1
+bootrom data from the rp2040js repository (`sim/bootrom.ts`, not committed).
+Put an upstream build at `build/baseline/a8_pico_cart.uf2` to include the
+upstream control. `node sim/bus_sim.mjs` takes `tads=`, `td=`, `period=` and
+`setup=` to probe margins.
+
+The emulator is instruction-accurate, not cycle-exact, and doesn't model the
+analogue side (bus capacitance, buffer delays beyond the fixed setup
+allowance), so a pass here is evidence, not proof: the real test is an
+Atari 400 or 800.
+
+## Static timing: `critical_path.py`
+
+Reads `arm-none-eabi-objdump -d` output and reports, for each emulation loop,
+the worst-case cycles from seeing PHI2 (or, for the 400/800 loops, sampling
+the bus) to driving the data bus.

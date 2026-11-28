@@ -1,0 +1,291 @@
+/*
+ * Atari cartridge bus simulation for the A8PicoCart firmware.
+ *
+ * Runs a real firmware UF2 in rp2040js (Wokwi's RP2040 emulator) and drives
+ * the cartridge port pins the way an Atari does, in nanoseconds:
+ *
+ *   - XL/XE: pin S is PHI2 (high for the second half of each bus cycle).
+ *   - 400/800: pin S is RASTIME = NAND(PHI1, PHI2 delayed ~100ns): low for
+ *     ~100ns starting just after PHI2 falls, high the rest of the cycle.
+ *
+ * Address, S4/S5, CCTL and R/W hold for 20ns after PHI2 falls, then are
+ * GARBAGE (pseudo-random) until the address settles 140ns into PHI1 (6502A
+ * worst case), so firmware that samples the bus too early fails loudly.
+ * Write data is valid from PHI2 + 100ns until 20ns after PHI2 falls.
+ *
+ * It checks that the cart drives the right byte on cartridge ($A000) and
+ * CCTL ($D5xx) reads from 70ns before PHI2 falls (6502 setup + the 800's
+ * 74LS243 buffer) until 5ns after, that it never drives the bus during
+ * other cycles, that CCTL writes are captured, and that the menu's command
+ * handshake ($D5DF write, then polling $D500 for $11) works.
+ *
+ * Usage: node bus_sim.mjs <firmware.uf2> <xl|ras> [expect-pass|expect-fail] [map file]
+ * The bootrom comes from rp2040js's demo/bootrom.ts (see README.md).
+ */
+import { readFileSync } from 'fs';
+import { Simulator, ConsoleLogger, LogLevel } from 'rp2040js';
+
+const [, , uf2Path, mode = 'ras', expectation = 'expect-pass', mapPath, ...opts] = process.argv;
+const optNum = (name, def) => {
+	const o = opts.find((x) => x.startsWith(name + '='));
+	return o ? Number(o.split('=')[1]) : def;
+};
+
+// ---- timing (ns) ----
+const T = optNum('period', 1e9 / 1789773);	// NTSC bus cycle, 558.7ns (PAL 564)
+const HALF = T / 2;
+const T_AH = 20;		// address hold after PHI2 falls
+const T_ADS = optNum('tads', 140);	// address (and decoded S4/S5/CCTL) valid after PHI2 falls
+const T_MDS = 100;		// CPU write data valid after PHI2 rises
+const T_HW = 20;		// CPU write data hold after PHI2 falls
+const RAS_GATE = 10;	// RASTIME falls this long after PHI2 falls
+const RAS_LOW = optNum('td', 100);	// LC delay line: RASTIME low time
+const CHECK_EARLY = optNum('setup', 70);	// data must be on the bus this long before PHI2 falls
+const CHECK_LATE = 5;	// ... and still there this long after
+
+// ---- pins (A8PicoCart PCB) ----
+const ADDR_MASK = 0x1fff, DATA_SHIFT = 13, CCTL = 21, PIN_S = 22, RW = 23, S4 = 24, S5 = 25, RD4 = 26, RD5 = 27;
+
+// ---- load firmware ----
+const sim = new Simulator();
+const mcu = sim.rp2040;
+mcu.logger = new ConsoleLogger(LogLevel.Error);
+const bootromSrc = readFileSync(new URL('./bootrom.ts', import.meta.url), 'utf8');
+mcu.loadBootrom(new Uint32Array([...bootromSrc.matchAll(/0x[0-9a-f]{8}/g)].map((m) => Number(m[0]))));
+const uf2 = readFileSync(uf2Path);
+for (let off = 0; off + 512 <= uf2.length; off += 512) {
+	const target = uf2.readUInt32LE(off + 12), size = uf2.readUInt32LE(off + 16);
+	mcu.flash.set(uf2.subarray(off + 32, off + 32 + size), target - 0x10000000);
+}
+mcu.core.PC = 0x10000000;
+
+// optional: firmware globals from the map file, for the report
+const symbols = {};
+if (mapPath) {
+	const map = readFileSync(mapPath, 'utf8');
+	for (const name of ['ras_mode', 'ras_sample_delay', 'measured_s_low', 'measured_s_period', 'cart_ram']) {
+		const m = map.match(new RegExp(`^\\s+0x([0-9a-f]+)\\s+${name}\\s*$`, 'm'));
+		if (m) symbols[name] = parseInt(m[1], 16);
+	}
+}
+const readRam32 = (addr) => mcu.sramView.getUint32(addr - 0x20000000, true);
+const symbolAt = (name) => {
+	const m = readFileSync(mapPath, 'utf8').match(new RegExp(`^\\s+0x([0-9a-f]+)\\s+${name}\\s*$`, 'm'));
+	if (!m) throw new Error(`symbol ${name} not in ${mapPath}`);
+	return parseInt(m[1], 16);
+};
+
+// ---- the menu ROM, for expected cartridge read data ----
+const romH = readFileSync(new URL('../../source/Pico VSCode Project/a8_pico_cart/rom.h', import.meta.url), 'utf8');
+const rom = [...romH.split('{')[1].split('}')[0].matchAll(/0x([0-9a-f]{2})/g)].map((m) => parseInt(m[1], 16));
+
+// ---- bus script ----
+let seed = 12345;
+const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) >>> 8) & 0xffff;
+const idle = (i) => ({ addr: 0x0600 + (i & 0xff), region: 'ram', rw: 1 });
+const script = [];
+const add = (c) => script.push(c);
+const cartRead = (off) => add({ addr: 0xa000 | off, region: 's5', rw: 1, expect: rom[off], what: `read $${(0xa000 | off).toString(16)}` });
+
+/*
+ * engine=NAME[:arg] — white-box test of one cartridge emulation loop: once the
+ * menu is up, fill cart_ram with PAT(i), jump the CPU into NAME (the *_ras
+ * variant on a 400/800 bus) and check its reads against a model of the cart.
+ */
+const engineOpt = opts.find((x) => x.startsWith('engine='));
+const PAT = (i) => (i * 37 + (i >> 8) * 11 + 5) & 0xff;
+let engine = null;
+if (engineOpt) {
+	const [name, arg] = engineOpt.split('=')[1].split(':');
+	engine = { name, arg: Number(arg || 0) };
+	const ram = (what, addr) => add({ addr, region: 'ram', rw: what === 'w' ? 0 : 1, data: rnd() & 0xff });
+	const s4 = (off, expect) => add(expect === null ? { addr: 0x8000 | off, region: 's4', rw: 1 } : { addr: 0x8000 | off, region: 's4', rw: 1, expect, what: `S4 read $${(0x8000 | off).toString(16)}` });
+	const s5 = (off, expect) => add(expect === null ? { addr: 0xa000 | off, region: 's5', rw: 1 } : { addr: 0xa000 | off, region: 's5', rw: 1, expect, what: `S5 read $${(0xa000 | off).toString(16)}` });
+	const cctlW = (a, data) => add({ addr: 0xd500 | a, region: 'cctl', rw: 0, data });
+	const cctlR = (a, expect) => add(expect === undefined ? { addr: 0xd500 | a, region: 'cctl', rw: 1 } : { addr: 0xd500 | a, region: 'cctl', rw: 1, expect, what: `CCTL read $d5${a.toString(16).padStart(2, '0')}` });
+	for (let i = 0; i < 8; i++) ram('r', 0x0600 + i);	// let the loop start
+	if (name === 'emulate_standard_8k') {
+		for (let i = 0; i < 200; i++) { const o = rnd() & 0x1fff; s5(o, PAT(o)); if (i % 3 === 0) ram('w', 0x0700 + i); }
+	} else if (name === 'emulate_XEGS_32k') {
+		let bank = 0;
+		for (let i = 0; i < 300; i++) {
+			const r = rnd() % 10, o = rnd() & 0x1fff;
+			if (r < 4) s4(o, PAT(bank * 8192 + o));
+			else if (r < 7) s5(o, PAT(0x6000 + o));
+			else if (r < 8) { const d = rnd() & 0x7f; cctlW(rnd() & 0xff, d); bank = d & 3; }
+			else ram(r === 8 ? 'w' : 'r', 0x0600 + (o & 0xff));
+		}
+	} else if (name === 'emulate_atarimax_128k') {
+		let bank = 0, on = true;
+		for (let i = 0; i < 300; i++) {
+			const r = rnd() % 10, o = rnd() & 0x1fff;
+			if (r < 6) s5(o, on ? PAT(bank * 8192 + o) : null);
+			else if (r < 8) {
+				const a = rnd() & (r === 6 ? 0x1f : 0xff);	// mostly bank registers
+				if (rnd() & 1) cctlW(a, rnd() & 0xff); else cctlR(a);
+				if ((a & 0xe0) === 0) { bank = a & 0xf; on = !(a & 0x10); }
+			} else ram(r === 8 ? 'w' : 'r', 0x0600 + (o & 0xff));
+		}
+	} else if (name === 'emulate_megacart') {
+		const mask = { 16: 0, 32: 1, 64: 3, 128: 7 }[engine.arg];
+		let bank = 0, on = true;
+		for (let i = 0; i < 300; i++) {
+			const r = rnd() % 10, o = rnd() & 0x1fff;
+			if (r < 4) s4(o, on ? PAT(16384 * bank + o) : null);
+			else if (r < 7) s5(o, on ? PAT(16384 * bank + 0x2000 + o) : null);
+			else if (r < 8) { const d = (rnd() & 0x07) | (rnd() % 6 === 0 ? 0x80 : 0); cctlW(rnd() & 0xff, d); bank = d & mask; on = !(d & 0x80); }
+			else ram(r === 8 ? 'w' : 'r', 0x0600 + (o & 0xff));
+		}
+	} else if (name === 'feed_XEX_loader') {
+		let bank = 0;
+		for (let i = 0; i < 300; i++) {
+			const r = rnd() % 10, a = rnd() & 0xff;
+			if (r < 5) cctlR(a, PAT(256 * (bank & 0x1ff) + a));
+			else if (r < 6) { const d = rnd() & 0xff; cctlW(0, d); bank = (bank & 0xff00) | d; }
+			else if (r < 7) { const d = rnd() & 0x01; cctlW(1, d); bank = (bank & 0x00ff) | (d << 8); }
+			else ram(r === 7 ? 'w' : 'r', 0x0600 + a);
+		}
+	} else throw new Error(`no model for ${name}`);
+}
+
+// 1. menu ROM reads in a 6502-like stream, with RAM reads and writes between
+if (!engine) {
+for (let i = 0; i < 64; i++) {
+	cartRead(rnd() & 0x1fff);
+	if (i % 3 === 0) add({ addr: 0x0600 + i, region: 'ram', rw: 0, data: rnd() & 0xff });	// CPU write to RAM
+	if (i % 4 === 0) add(idle(i));
+}
+// sequential code fetch from the cart, back to back
+for (let off = 0x0000; off < 0x0040; off++) cartRead(off);
+// 2. CCTL: $D500 reads $11 (cart ready)
+add({ addr: 0xd500, region: 'cctl', rw: 1, expect: 0x11, what: 'read $d500' });
+// 3. CCTL writes captured and read back
+const written = [];
+for (let a = 0x01; a <= 0x20; a++) {
+	const v = rnd() & 0xff;
+	written.push([a, v]);
+	add({ addr: 0xd500 | a, region: 'cctl', rw: 0, data: v });
+	if (a % 5 === 0) add(idle(a));
+}
+for (const [a, v] of written) add({ addr: 0xd500 | a, region: 'cctl', rw: 1, expect: v, what: `read back $d5${a.toString(16).padStart(2, '0')}` });
+// 4. command handshake: write $D5DF (CART_CMD_ROOT_DIR), poll $D500 until $11
+add({ addr: 0xd5df, region: 'cctl', rw: 0, data: 0x04 });
+for (let i = 0; i < 4000; i++) add({ addr: 0xd500, region: 'cctl', rw: 1, poll: 0x11 });
+// 5. and the menu ROM still reads correctly afterwards
+for (let i = 0; i < 32; i++) cartRead(rnd() & 0x1fff);
+}
+
+// ---- bus state as a function of time ----
+let kStart = Infinity;		// script starts when the cart is ready (RD5 high)
+const cycleAt = (k) => (k >= kStart && k - kStart < script.length ? script[k - kStart] : idle(k));
+const garbage = (k, t) => {
+	let x = (Math.imul(k, 2654435761) ^ Math.imul(Math.floor(t / 10), 40503)) >>> 0;
+	x ^= x >>> 13; x = Math.imul(x, 0x5bd1e995) >>> 0; x ^= x >>> 15;
+	return x;
+};
+const selects = (c) => ((c.region === 'cctl' ? 0 : 1) << CCTL) | ((c.region === 's4' ? 0 : 1) << S4) | ((c.region === 's5' ? 0 : 1) << S5) | (c.rw << RW);
+const SELECT_MASK = (1 << CCTL) | (1 << S4) | (1 << S5) | (1 << RW);
+
+function busInputs(t) {
+	const k = Math.floor(t / T), ph = t - k * T;
+	const cur = cycleAt(k), prev = cycleAt(k - 1);
+	let v;
+	if (ph < T_AH) v = (prev.addr & ADDR_MASK) | selects(prev);
+	else if (ph < T_ADS) v = garbage(k, ph) & (ADDR_MASK | SELECT_MASK);
+	else v = (cur.addr & ADDR_MASK) | selects(cur);
+	let data;
+	if (prev.rw === 0 && ph < T_HW) data = prev.data;
+	else if (cur.rw === 0 && ph >= HALF + T_MDS) data = cur.data;
+	else data = garbage(k + 7, ph) & 0xff;
+	v |= data << DATA_SHIFT;
+	const pinS = mode === 'xl' ? ph >= HALF : !(ph >= RAS_GATE && ph < RAS_GATE + RAS_LOW);
+	if (pinS) v |= 1 << PIN_S;
+	return v >>> 0;
+}
+
+// ---- run ----
+let applied = -1;
+function applyInputs(v) {
+	const diff = (applied ^ v) >>> 0;
+	if (!diff) return;
+	for (let p = 0; p < 26; p++) if (diff & (1 << p)) mcu.gpio[p].setInputValue(!!(v & (1 << p)));
+	applied = v;
+}
+const driven = () => {
+	let oe = 0, val = 0;
+	for (let b = 0; b < 8; b++) {
+		const g = mcu.gpio[DATA_SHIFT + b];
+		if (g.outputEnable) oe |= 1 << b;
+		if (g.outputValue) val |= 1 << b;
+	}
+	return { oe, val };
+};
+
+const results = { readsOk: 0, readsBad: 0, contention: 0, pollAnswered: false, pollBad: 0, pollCycles: 0 };
+const failures = [];
+const fail = (msg) => { if (failures.length < 12) failures.push(msg); };
+const pollState = { done: false, waited: 0 };
+
+const END_SLACK = 50;
+let nextCheck = { k: 0, stage: 0 };
+const checkTimes = (k) => [k * T + HALF + 40, k * T + T - CHECK_EARLY, k * T + T + CHECK_LATE];
+let readyAt = null;
+const maxNanos = 400e6;	// 400ms of simulated time is plenty
+
+while (sim.clock.nanos < maxNanos) {
+	const t = sim.clock.nanos;
+	applyInputs(busInputs(t));
+	if (kStart === Infinity && mcu.gpio[RD5].outputEnable && mcu.gpio[RD5].outputValue) {
+		readyAt = t;
+		kStart = Math.floor(t / T) + 20;
+		nextCheck = { k: kStart, stage: 0 };
+		if (engine) {
+			// the menu loop is running, so the deferred RAM code has been copied
+			const base = symbolAt('cart_ram') - 0x20000000;
+			for (let i = 0; i < 131072; i++) mcu.sram[base + i] = PAT(i);
+			const ras = readRam32(symbolAt('ras_mode')) & 0xff;
+			const forced = opts.find((x) => x.startsWith('fn='));	// control runs: force a variant
+			const fn = forced ? forced.split('=')[1] : engine.name === 'emulate_standard_8k' || !ras ? engine.name : engine.name + '_ras';
+			engine.fn = fn;
+			mcu.core.registers[0] = engine.arg;
+			mcu.core.PC = symbolAt(fn);
+		}
+	}
+	// checks, in time order
+	while (kStart !== Infinity && t >= checkTimes(nextCheck.k)[nextCheck.stage]) {
+		const k = nextCheck.k, c = cycleAt(k), stage = nextCheck.stage, d = driven();
+		if (k - kStart >= script.length) break;
+		if (c.expect !== undefined && stage > 0) {
+			if (d.oe === 0xff && d.val === c.expect) results.readsOk++;
+			else { results.readsBad++; fail(`cycle ${k - kStart} ${c.what}: ${stage === 1 ? 'before' : 'after'} PHI2 fall data ${d.oe === 0xff ? '$' + d.val.toString(16) : 'not driven (oe ' + d.oe.toString(2) + ')'}, want $${c.expect.toString(16)}`); }
+		} else if (c.poll !== undefined && stage === 1) {
+			// while the cart is busy the 6502 reads an undriven bus and polls
+			// again; any value but $11 is fine then (re-entering the menu loop
+			// mid-cycle can leave the previous byte on the pins briefly)
+			if (!pollState.done) {
+				results.pollCycles++;
+				if (d.oe === 0xff && d.val === c.poll) { pollState.done = true; results.pollAnswered = true; }
+			} else if (!(d.oe === 0xff && d.val === c.poll)) { results.pollBad++; fail(`cycle ${k - kStart} poll $d500 after ready: oe ${d.oe.toString(2)} val $${d.val.toString(16)}`); }
+		} else if (c.expect === undefined && c.poll === undefined && stage === 0 && d.oe !== 0) {
+			results.contention++;
+			fail(`cycle ${k - kStart} ${c.rw ? 'read' : 'write'} $${c.addr.toString(16)} (${c.region}): cart drives the bus (oe ${d.oe.toString(2)})`);
+		}
+		nextCheck = stage < 2 ? { k, stage: stage + 1 } : { k: k + 1, stage: 0 };
+	}
+	if (kStart !== Infinity && Math.floor(t / T) > kStart + script.length + END_SLACK) break;
+	if (mcu.core.waiting) sim.clock.tick(Math.max(1, Math.min(sim.clock.nanosToNextAlarm, 10)));
+	else sim.clock.tick(mcu.core.executeInstruction() * 1e9 / mcu.clkSys);
+}
+
+const reads = script.filter((c) => c.expect !== undefined).length;
+const ok = readyAt !== null && results.readsBad === 0 && results.contention === 0 && (engine || results.pollAnswered) && results.pollBad === 0 && results.readsOk === 2 * reads;
+const g = (n) => (symbols[n] !== undefined ? readRam32(symbols[n]) : '?');
+console.log(`${uf2Path.split(/[\\/]/).pop()}${engine ? `  ${engine.fn}(${engine.arg})` : ''}  pin S = ${mode === 'xl' ? 'PHI2 (XL/XE)' : `RASTIME (400/800, low ${RAS_LOW}ns)`}  period ${T.toFixed(1)}ns  tADS ${T_ADS}ns`);
+console.log(`  cart ready (RD5 high) at ${readyAt === null ? 'never' : (readyAt / 1e6).toFixed(2) + 'ms simulated'};  firmware: ras_mode=${g('ras_mode') === '?' ? '?' : g('ras_mode') & 0xff} measured low/period=${g('measured_s_low')}/${g('measured_s_period')} cycles, sample delay ${g('ras_sample_delay')}`);
+console.log(`  cart/CCTL reads correct: ${results.readsOk / 2}/${reads}  (wrong ${results.readsBad})`);
+console.log(`  bus driven during other cycles: ${results.contention}`);
+if (!engine) console.log(`  $D5DF command -> $D500 = $11 handshake: ${results.pollAnswered ? `answered after ${results.pollCycles} polls` : 'NO ANSWER'}${results.pollBad ? `, ${results.pollBad} bad polls` : ''}`);
+for (const f of failures) console.log('    ' + f);
+console.log(`  => ${ok ? 'PASS' : 'FAIL'}`);
+const wantPass = expectation !== 'expect-fail';
+process.exit(ok === wantPass ? 0 : 1);

@@ -1,2 +1,6 @@
 # local build output (build.sh); the release UF2 lives in firmware/
 /build/
+
+# bus simulation: npm install, downloaded bootrom
+/tests/sim/node_modules/
+/tests/sim/bootrom.ts

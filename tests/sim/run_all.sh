@@ -1,0 +1,37 @@
+#!/bin/bash
+# Runs the firmware in rp2040js against simulated XL/XE and 400/800 cartridge
+# buses (see bus_sim.mjs). Needs node >= 18; run ../../build.sh first.
+#   ./run_all.sh [new.uf2] [upstream.uf2]
+set -u
+cd "$(dirname "$0")"
+NEW="${1:-../../build/a8_pico_cart.uf2}"
+NEWMAP="${NEW%.uf2}.elf.map"
+OLD="${2:-../../build/baseline/a8_pico_cart.uf2}"
+[ -d node_modules/rp2040js ] || npm install --no-audit --no-fund >/dev/null
+[ -f bootrom.ts ] || curl -fsSL -o bootrom.ts https://raw.githubusercontent.com/wokwi/rp2040js/main/demo/bootrom.ts
+PAL=$(node -e 'console.log(1e9/1773447)')
+fails=0
+run() { node bus_sim.mjs "$@" || { echo "  ^^^ UNEXPECTED RESULT"; fails=$((fails+1)); }; echo; }
+
+echo "### this firmware"
+run "$NEW" ras expect-pass "$NEWMAP"
+run "$NEW" ras expect-pass "$NEWMAP" td=70
+run "$NEW" ras expect-pass "$NEWMAP" td=130
+run "$NEW" ras expect-pass "$NEWMAP" period="$PAL"
+run "$NEW" ras expect-pass "$NEWMAP" tads=200
+run "$NEW" xl expect-pass "$NEWMAP"
+run "$NEW" xl expect-pass "$NEWMAP" period="$PAL"
+echo "### cartridge emulation loops (white box: cart_ram filled with a pattern)"
+for e in emulate_standard_8k emulate_XEGS_32k:0 emulate_atarimax_128k emulate_megacart:64 feed_XEX_loader; do
+	run "$NEW" ras expect-pass "$NEWMAP" engine=$e
+	run "$NEW" xl expect-pass "$NEWMAP" engine=$e
+done
+echo "### control: the XL/XE (= upstream) loop on a 400/800 bus must fail"
+run "$NEW" ras expect-fail "$NEWMAP" engine=emulate_XEGS_32k:0 fn=emulate_XEGS_32k
+if [ -f "$OLD" ]; then
+	echo "### upstream firmware (control: should fail on the 400/800 bus, pass on XL)"
+	run "$OLD" ras expect-fail
+	run "$OLD" xl expect-pass
+fi
+echo "$fails unexpected result(s)"
+exit $fails

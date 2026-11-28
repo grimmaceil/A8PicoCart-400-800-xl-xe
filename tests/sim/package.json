@@ -1,0 +1,8 @@
+{
+  "name": "a8picocart-bus-sim",
+  "private": true,
+  "description": "Runs the A8PicoCart firmware in rp2040js against a simulated Atari cartridge bus",
+  "type": "module",
+  "scripts": { "test": "node bus_sim.mjs" },
+  "dependencies": { "rp2040js": "1.4.3" }
+}
