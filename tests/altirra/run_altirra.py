@@ -33,6 +33,9 @@ def geometry(atr):
     hdr = open(atr, 'rb').read(16)
     assert hdr[0] == 0x96 and hdr[1] == 0x02, 'not an ATR'
     size = (hdr[2] | hdr[3] << 8 | hdr[6] << 16) * 16
+    # some ATRs' headers claim more than the file holds (twice as much: an
+    # old tool's bug); the firmware sizes the disk from the file, so do that
+    size = min(size, os.path.getsize(atr) - 16)
     secsize = hdr[4] | hdr[5] << 8
     nsec = size // 128 if secsize == 128 else 3 + (size - 384) // secsize
     return size, secsize, nsec

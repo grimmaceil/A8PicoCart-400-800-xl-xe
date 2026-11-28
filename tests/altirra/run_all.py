@@ -23,6 +23,7 @@ directory.
 import argparse
 import glob
 import os
+import re
 import sys
 import tempfile
 import zlib
@@ -208,7 +209,7 @@ def main():
         if a.only and a.only not in name:
             continue
         path, ostype = oses[osname]
-        d = os.path.join(out, name.replace(' ', '_').replace('/', '_'))
+        d = os.path.join(out, re.sub(r'[^A-Za-z0-9._()-]', '_', name))
         xl = ostype == 'xl'	# (the XL OS's D2: timeout on the real SIO bus takes longer)
         r = run_altirra.run(a.rom, path, ostype, disks[fmt], mem='64K' if xl else mem, pal=pal, done=done,
                             frames=6000 if xl else 3000, timeout=300 if xl else 150, keep=d,
@@ -230,7 +231,7 @@ def main():
             if a.only and a.only not in name:
                 continue
             path, ostype = oses[osname]
-            d = os.path.join(out, name.replace(' ', '_').replace('/', '_')[:60])
+            d = os.path.join(out, re.sub(r'[^A-Za-z0-9._()-]', '_', name)[:60])
             r = run_altirra.run(a.rom, path, ostype, g, mem='48K', done=None, frames=1500,
                                 timeout=120, keep=d, shot=os.path.join(d, 'screen.png'))
             p = check_game(r)
