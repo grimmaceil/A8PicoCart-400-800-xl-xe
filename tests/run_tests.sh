@@ -13,4 +13,6 @@ gcc -O1 -w -I"$FW/fatfs" -o "$OUT/mkflashfs" "$HERE/mkflashfs.c" "$FW/fatfs/ff.c
 head -c 8208 /dev/zero > "$OUT/ALPHA.CAR"; head -c 8192 /dev/zero > "$OUT/beta.rom"; head -c 300 /dev/zero > "$OUT/GAMMA.XEX"
 "$OUT/mkflashfs" "$HERE/sim/flashfs.img" "$OUT/ALPHA.CAR" "$OUT/beta.rom" "$OUT/GAMMA.XEX" > /dev/null
 echo "flash FS image for the bus simulation: tests/sim/flashfs.img"
+gcc -std=c11 -Wall -Wextra -Werror -I"$FW" "$HERE/test_atr_sio.c" "$FW/atr_sio.c" -o "$OUT/test_atr_sio"
+"$OUT/test_atr_sio"
 rm -rf "$OUT"

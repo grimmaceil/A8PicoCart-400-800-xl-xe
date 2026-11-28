@@ -32,12 +32,18 @@ if [ -f flashfs.img ]; then
 	run "$NEW" xl expect-pass "$NEWMAP" fs=flashfs.img dirtest=3:ALPHA.CAR
 fi
 echo "### cartridge emulation loops (white box: cart_ram filled with a pattern)"
-for e in emulate_standard_8k emulate_XEGS_32k:0 emulate_atarimax_128k emulate_megacart:64 feed_XEX_loader; do
+for e in emulate_standard_8k emulate_XEGS_32k:0 emulate_atarimax_128k emulate_megacart:64 feed_XEX_loader emulate_atr400; do
 	run "$NEW" ras expect-pass "$NEWMAP" engine=$e
 	run "$NEW" xl expect-pass "$NEWMAP" engine=$e
 done
 echo "### control: the XL/XE (= upstream) loop on a 400/800 bus must fail"
 run "$NEW" ras expect-fail "$NEWMAP" engine=emulate_XEGS_32k:0 fn=emulate_XEGS_32k
+run "$NEW" ras expect-fail "$NEWMAP" engine=emulate_atr400 fn=emulate_atr400
+echo "### 400/800 ATR mode bus loop at the timing margins"
+run "$NEW" ras expect-pass "$NEWMAP" engine=emulate_atr400 td=70
+run "$NEW" ras expect-pass "$NEWMAP" engine=emulate_atr400 td=130
+run "$NEW" ras expect-pass "$NEWMAP" engine=emulate_atr400 period="$PAL"
+run "$NEW" ras expect-pass "$NEWMAP" engine=emulate_atr400 tads=200
 if [ -f "$OLD" ]; then
 	echo "### upstream firmware (control: should fail on the 400/800 bus, pass on XL)"
 	run "$OLD" ras expect-fail

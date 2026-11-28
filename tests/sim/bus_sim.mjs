@@ -109,6 +109,8 @@ const cartRead = (off) => {
  */
 const engineOpt = opts.find((x) => x.startsWith('engine='));
 const PAT = (i) => (i * 37 + (i >> 8) * 11 + 5) & 0xff;
+const WIN = (a) => (a * 13 + 0x5a) & 0xff;	// emulate_atr400: atr_win
+const BUF = (i) => (i * 29 + 0x33) & 0xff;	// emulate_atr400: atr_buf
 let engine = null;
 if (engineOpt) {
 	const [name, arg] = engineOpt.split('=')[1].split(':');
@@ -160,6 +162,58 @@ if (engineOpt) {
 			else if (r < 7) { const d = rnd() & 0x01; cctlW(1, d); bank = (bank & 0x00ff) | (d << 8); }
 			else ram(r === 7 ? 'w' : 'r', 0x0600 + a);
 		}
+	} else if (name === 'emulate_atr400') {
+		// 400/800 ATR mode, core 1's loop (atari_cart.c, "400/800 ATR mode").
+		// atr_win and atr_buf start as WIN() and BUF() (set when the loop
+		// starts); this script plays core 0 too, through 'action' cycles that
+		// poke the firmware's RAM, as core 0 would after an AW_GO.
+		const AW_DATA = 0xf8, AW_GO = 0xf9, AW_SHOW = 0xfa, AW_REWIND = 0xfb;
+		const win = Array.from({ length: 256 }, (_, a) => WIN(a));
+		win[AW_GO] = 0;
+		const buf = Array.from({ length: 1024 }, (_, i) => BUF(i));
+		let show = true, idx = 0, seq = 0;
+		const act = (fn) => add({ addr: 0x0600, region: 'ram', rw: 1, action: fn });
+		const sym = (n) => symbolAt(n) - 0x20000000;
+		const rd5 = () => act(((want) => () => (mcu.gpio[RD5].outputValue === want ? null : `RD5 ${mcu.gpio[RD5].outputValue ? 'high' : 'low'}, want ${want ? 'high' : 'low'}`))(show));
+		for (let i = 0; i < 600; i++) {
+			const r = rnd() % 24, o = rnd() & 0x1fff;
+			if (r < 5) s5(o, show ? rom[o] : null);	// hidden: RAM's, the cart must keep off
+			else if (r < 8) { const a = rnd() % 0xf0; cctlR(a, win[a]); }	// the trap's code
+			else if (r < 9) { const a = 0xf0 + (rnd() & 7), d = rnd() & 0xff; cctlW(a, d); win[a] = d; }
+			else if (r < 10) { const a = [0xf0 + (rnd() & 7), AW_SHOW, AW_REWIND, 0xfc + (rnd() & 3)][rnd() & 3]; cctlR(a, win[a]); }
+			else if (r < 11) cctlW(rnd() % 0xf0, rnd() & 0xff);	// code: not writable
+			else if (r < 12) cctlW(0xfc + (rnd() & 3), rnd() & 0xff);	// signature: not writable
+			else if (r < 13) { const d = rnd() & 0xff; cctlW(AW_SHOW, d); show = !!(d & 1); ram('r', 0x0601); rd5(); }
+			else if (r < 14) { cctlW(AW_REWIND, rnd() & 0xff); idx = 0; }
+			else if (r < 17) { cctlR(AW_DATA, buf[idx & 1023]); idx++; }
+			else if (r < 19) { const d = rnd() & 0xff; cctlW(AW_DATA, d); buf[idx & 1023] = d; idx++; }
+			else if (r < 20) {
+				// a command: busy until "core 0" answers, then the status and its buffer
+				cctlW(AW_GO, rnd() & 0xff);
+				idx = 0; seq++; win[AW_GO] = 0;
+				for (let j = 0; j < 4; j++) cctlR(AW_GO, 0);
+				const status = [0x01, 0x8b, 0x90][rnd() % 3], fill = rnd() & 0xff;
+				act(((s, f, n) => () => {
+					const got = mcu.sramView.getUint32(sym('atr_go_seq'), true);
+					if (got !== n) return `atr_go_seq ${got}, want ${n}`;
+					for (let k = 0; k < 1024; k++) mcu.sram[sym('atr_buf') + k] = (f + 3 * k) & 0xff;
+					mcu.sram[sym('atr_win') + AW_GO] = s;
+					return null;
+				})(status, fill, seq));
+				for (let k = 0; k < 1024; k++) buf[k] = (fill + 3 * k) & 0xff;
+				win[AW_GO] = status;
+				cctlR(AW_GO, status);
+				for (let j = 0; j < 6; j++) { cctlR(AW_DATA, buf[idx & 1023]); idx++; }
+			}
+			else ram(r < 22 ? 'r' : 'w', 0x0600 + (o & 0xff));
+		}
+		act(() => {	// the data port's writes reached atr_buf
+			for (let k = 0; k < 1024; k++) {
+				const v = mcu.sram[sym('atr_buf') + k];
+				if (v !== buf[k]) return `atr_buf[${k}] $${v.toString(16)}, want $${buf[k].toString(16)}`;
+			}
+			return null;
+		});
 	} else throw new Error(`no model for ${name}`);
 }
 
@@ -273,7 +327,7 @@ const driven = () => {
 	return { oe, val };
 };
 
-const results = { readsOk: 0, readsBad: 0, contention: 0, pollAnswered: false, pollBad: 0, pollCycles: 0 };
+const results = { readsOk: 0, readsBad: 0, contention: 0, pollAnswered: false, pollBad: 0, pollCycles: 0, actionsBad: 0 };
 const failures = [];
 const fail = (msg) => { if (failures.length < 12) failures.push(msg); };
 const pollDone = new Set();	// poll groups answered with $11
@@ -298,12 +352,27 @@ while (sim.clock.nanos < maxNanos) {
 			mcu.sram.set(mcu.flash.subarray(dSrc - 0x10000000, dSrc - 0x10000000 + (dEnd - dStart)), dStart - 0x20000000);
 			const base = symbolAt('cart_ram') - 0x20000000;
 			for (let i = 0; i < 131072; i++) mcu.sram[base + i] = PAT(i);
+			if (engine.name === 'emulate_atr400') {
+				const win = symbolAt('atr_win') - 0x20000000, buf = symbolAt('atr_buf') - 0x20000000;
+				for (let a = 0; a < 256; a++) mcu.sram[win + a] = a === 0xf9 ? 0 : WIN(a);
+				for (let i = 0; i < 1024; i++) mcu.sram[buf + i] = BUF(i);
+				mcu.sramView.setUint32(symbolAt('atr_go_seq') - 0x20000000, 0, true);
+			}
 			const ras = readRam32(symbolAt('ras_mode')) & 0xff;
 			const forced = opts.find((x) => x.startsWith('fn='));	// control runs: force a variant
 			const fn = forced ? forced.split('=')[1] : engine.name === 'emulate_standard_8k' || !ras ? engine.name : engine.name + '_ras';
 			engine.fn = fn;
 			mcu.core.registers[0] = engine.arg;
 			mcu.core.PC = symbolAt(fn);
+		}
+	}
+	// script actions (engine models): run as their cycle starts
+	if (kStart !== Infinity) {
+		const c = script[Math.floor(t / T) - kStart];
+		if (c && c.action && !c.done) {
+			c.done = true;
+			const msg = c.action();
+			if (msg) { results.actionsBad++; fail(`cycle ${Math.floor(t / T) - kStart}: ${msg}`); }
 		}
 	}
 	// checks, in time order
@@ -336,12 +405,14 @@ while (sim.clock.nanos < maxNanos) {
 const reads = script.filter((c) => c.expect !== undefined).length;
 const groups = new Set(script.filter((c) => c.poll !== undefined).map((c) => c.group ?? 0));
 if ([...groups].some((g) => !pollDone.has(g))) results.pollAnswered = false;
-const ok = readyAt !== null && results.readsBad === 0 && results.contention === 0 && (engine || results.pollAnswered) && results.pollBad === 0 && results.readsOk === 2 * reads;
+const actions = script.filter((c) => c.action).length, actionsRun = script.filter((c) => c.done).length;
+const ok = readyAt !== null && results.readsBad === 0 && results.contention === 0 && results.actionsBad === 0 && actionsRun === actions && (engine || results.pollAnswered) && results.pollBad === 0 && results.readsOk === 2 * reads;
 const g = (n) => (symbols[n] !== undefined ? readRam32(symbols[n]) : '?');
 console.log(`${uf2Path.split(/[\\/]/).pop()}${engine ? `  ${engine.fn}(${engine.arg})` : ''}  pin S = ${mode === 'xl' ? 'PHI2 (XL/XE)' : `RASTIME (400/800, low ${RAS_LOW}ns)`}  period ${T.toFixed(1)}ns  tADS ${T_ADS}ns`);
 console.log(`  cart ready (RD5 high) at ${readyAt === null ? 'never' : (readyAt / 1e6).toFixed(2) + 'ms simulated'};  firmware: ras_mode=${g('ras_mode') === '?' ? '?' : g('ras_mode') & 0xff} measured low/period=${g('measured_s_low')}/${g('measured_s_period')} cycles, sample delay ${g('ras_sample_delay')}`);
 console.log(`  cart/CCTL reads correct: ${results.readsOk / 2}/${reads}  (wrong ${results.readsBad})`);
 console.log(`  bus driven during other cycles: ${results.contention}`);
+if (actions) console.log(`  firmware state checks: ${actionsRun - results.actionsBad}/${actions} passed`);
 if (!engine) console.log(`  $D5DF command -> $D500 = $11 handshake: ${results.pollAnswered ? `answered after ${results.pollCycles} polls` : 'NO ANSWER'}${results.pollBad ? `, ${results.pollBad} bad polls` : ''}`);
 if (symbols.boot_rom !== undefined && !engine) {
 	const b = symbols.boot_rom - 0x20000000, toAscii = (c) => String.fromCharCode(c < 0x40 ? c + 0x20 : c < 0x60 ? c - 0x40 : c);
