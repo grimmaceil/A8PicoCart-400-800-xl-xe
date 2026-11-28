@@ -87,7 +87,12 @@ const script = [];
 const add = (c) => script.push(c);
 // the firmware writes its bus measurement into the menu's blank credits space
 // ($A802-$A817, before "Electrotrains 2023"), so those bytes differ from rom.h
-const BANNER_GAP = [0x0802, 0x0818];
+const BANNER_GAP = (() => {
+	const credit = [...'Electrotrains 2023'].map((c) => { const a = c.charCodeAt(0); return a >= 0x20 && a < 0x60 ? a - 0x20 : a; });
+	for (let i = 22; i + credit.length <= rom.length; i++)
+		if (credit.every((b, j) => rom[i + j] === b)) return [i - 22, i];
+	return [0x2000, 0x2000];
+})();
 const cartRead = (off) => {
 	if (off >= BANNER_GAP[0] && off < BANNER_GAP[1]) off = BANNER_GAP[1];
 	add({ addr: 0xa000 | off, region: 's5', rw: 1, expect: rom[off], what: `read $${(0xa000 | off).toString(16)}` });
