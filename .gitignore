@@ -7,3 +7,6 @@
 
 # agent worktrees
 /.claude/
+
+# python (tests/altirra, tests/critical_path.py)
+__pycache__/
