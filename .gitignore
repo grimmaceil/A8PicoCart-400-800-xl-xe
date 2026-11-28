@@ -8,3 +8,6 @@
 # agent worktrees
 /.claude/
 /tests/sim/flashfs.img
+
+# python (tests/altirra, tests/critical_path.py)
+__pycache__/
