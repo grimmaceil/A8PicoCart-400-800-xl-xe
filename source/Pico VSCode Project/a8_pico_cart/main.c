@@ -24,6 +24,7 @@
 #include "hardware/clocks.h"
 #include "hardware/structs/rosc.h"
 #include "hardware/structs/xip_ctrl.h"
+#include "pico/bootrom.h"
 
 #include "atari_cart.h"
 #include "fatfs_disk.h"
@@ -128,6 +129,8 @@ static void cdc_puts(const char *s)
 // USB serial commands:
 //   ?  boot diagnostics, flash chip and RX sample delay
 //   F  flash read test at the cart's 250MHz clock (flash_test.c, ~10s)
+//   B  reboot into the RP2040's USB bootloader (RPI-RP2), as if BOOTSEL
+//      were held, to flash a new UF2 without opening the case
 void cdc_task(void)
 {
   // connected() check for DTR bit
@@ -162,6 +165,18 @@ void cdc_task(void)
       {
         flash_read_test(cdc_puts);
         return;
+      }
+      if (memchr(buf, 'B', count))
+      {
+        // eject the drive first; the wait lets msc_disk.c's pending sector
+        // map write (250ms after the last write) finish
+        cdc_puts("rebooting into the USB bootloader (RPI-RP2)\r\n");
+        for (int i = 0; i < 50; i++)
+        {
+          tud_task();
+          sleep_ms(10);
+        }
+        reset_usb_boot(0, 0);
       }
 
       // Echo back

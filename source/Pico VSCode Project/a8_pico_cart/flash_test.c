@@ -55,8 +55,10 @@ uint32_t flash_jedec_id(void)
 	return (uint32_t)rx[1] << 16 | (uint32_t)rx[2] << 8 | rx[3];
 }
 
-// The SSI must be disabled to change the delay; nothing may read flash then
-static void __not_in_flash_func(set_rx_dly)(uint32_t dly)
+// The SSI must be disabled to change the delay; nothing may read flash then.
+// __no_inline: __not_in_flash_func alone let the compiler inline these into
+// one_pass(), in flash, which then hung fetching code with the SSI off.
+static void __no_inline_not_in_flash_func(set_rx_dly)(uint32_t dly)
 {
 	ssi_hw->ssienr = 0;
 	ssi_hw->rx_sample_dly = dly;
@@ -65,7 +67,7 @@ static void __not_in_flash_func(set_rx_dly)(uint32_t dly)
 
 // FNV-1a over the 32-bit words of n blocks from block first, read uncached
 // with RX sample delay dly; then the delay goes back to restore
-static void __not_in_flash_func(hash_blocks)(uint32_t first, uint32_t n, uint32_t dly, uint32_t restore, uint32_t *out)
+static void __no_inline_not_in_flash_func(hash_blocks)(uint32_t first, uint32_t n, uint32_t dly, uint32_t restore, uint32_t *out)
 {
 	const volatile uint32_t *p = (const volatile uint32_t *)(XIP_NOCACHE_NOALLOC_BASE + FT_BASE + first * FT_BLOCK);
 	uint32_t irq = save_and_disable_interrupts();
