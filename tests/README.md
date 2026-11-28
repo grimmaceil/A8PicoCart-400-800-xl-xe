@@ -96,21 +96,30 @@ Reads `arm-none-eabi-objdump -d` output and reports, for each emulation loop,
 the worst-case cycles from seeing PHI2 (or, for the 400/800 loops, sampling
 the bus) to driving the data bus.
 
-## The 400/800 ATR mode in Altirra: `altirra/run_all.py`
+## The ATR mode in Altirra: `altirra/run_all.py`
 
 Windows, with [Altirra](https://www.virtualdub.org/altirra.html) (4.40) and
-the 400/800 OS ROMs (rev. A and B, NTSC and PAL, found by CRC in `--osdir`):
+your own OS ROMs in `altirra/roms` (see its README; nothing is committed),
+found by CRC: the 400/800 OS rev. A and B, NTSC and PAL, and the XL/XE OS
+rev. 2 or 3. Missing ones are skipped.
 
-    python tests/altirra/run_all.py --rom build/rom/A8PicoCart.rom --osdir DIR [--games DIR]
+    python tests/altirra/run_all.py --rom build/rom/A8PicoCart.rom [--osdir DIR] [--games DIR] [--only TEXT]
 
-Runs the boot ROM's real 6502 code against the real OS ROMs on an emulated
-800, with an Altirra custom device (`altirra/a8pc400.atdevice.in`) modelling
-the cartridge. The test disk (`altirra/atrtest.asm`, built by
-`altirra/mkatrtest.py` as SD, ED and DD images) boots through the trap and
-checks SIO through it, then again after a warm start; at 16K to 48K; and
-from the menu (also on an 800XL, which must keep the XL/XE path). `--games`
-adds your own boot disks (25 seconds each, a screenshot each). Altirra runs
-minimised, in portable mode with its own settings file, and is stopped if an
-error box appears. `build/rom/A8PicoCart.rom` and `.lab` come from MADS
-(`mads A8PicoCart.asm -o:... -t:...`); `$ALTIRRA` and `$MADS` locate the
-tools.
+Runs the boot ROM's real 6502 code against the real OS ROMs, with an Altirra
+custom device (`altirra/a8pc400.atdevice.in`) modelling the cartridge. The
+test disk (`altirra/atrtest.asm`, built by `altirra/mkatrtest.py` as SD, ED
+and DD images) boots through the SIO trap and checks SIO through it, then
+again after a warm start:
+- on an 800 at 16K to 48K, with each 400/800 OS;
+- on an 800XL with the XL OS (64K, BASIC off): every machine uses the trap;
+- from the menu, on an 800 and an 800XL (the menu must open the ATR and
+  mount it for the trap, and the disk must then boot; on the XL the harness
+  turns BASIC off as a user holding OPTION would, since the menu's software
+  cold start otherwise turns it on).
+
+`--games` adds your own boot disks (25 seconds each, a screenshot each).
+Altirra runs minimised, in portable mode with its own settings file, and is
+stopped if an error box appears. `build/rom/A8PicoCart.rom` and `.lab` come
+from MADS (`mads A8PicoCart.asm -o:... -t:...`); `$ALTIRRA` and `$MADS`
+locate the tools. Altirra checks the 6502 and OS side only: it knows nothing
+of the cartridge's real bus timing.

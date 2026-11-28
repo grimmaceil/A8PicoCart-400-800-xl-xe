@@ -144,7 +144,6 @@ uint32_t measured_s_low = 0, measured_s_period = 0;	// raw measurement, for debu
 extern uint8_t __ram_deferred_start__[], __ram_deferred_end__[], __ram_deferred_source__[];
 
 #include "rom.h"
-#include "osrom.h"
 
 unsigned char __uninitialized_ram(boot_rom)[8192];	// RAM copy of A8PicoCart_rom
 unsigned char __uninitialized_ram(cart_ram)[128*1024];
@@ -157,12 +156,14 @@ char errorBuf[40];
 #define CART_CMD_UP_DIR				0x03
 #define CART_CMD_ROOT_DIR			0x04
 #define CART_CMD_SEARCH				0x05
-#define CART_CMD_LOAD_SOFT_OS		0x10
-#define CART_CMD_SOFT_OS_CHUNK		0x11
-#define CART_CMD_MOUNT_ATR			0x20	// unused, done automatically by firmware
-#define CART_CMD_READ_ATR_SECTOR	0x21
-#define CART_CMD_WRITE_ATR_SECTOR	0x22
-#define CART_CMD_ATR_HEADER			0x23
+// $10, $11, $21-$23: upstream's XL/XE ATR path (a patched OS in the RAM under
+// the OS ROM), removed: every machine uses the SIO trap ("400/800 ATR mode")
+
+// emulate_boot_rom's atrMode (RD5 low while serving): only upstream's XL/XE ATR
+// path set it, so it's always 0 now. A global, not a constant, so the compiler
+// keeps emulate_boot_rom the upstream function rather than a specialised copy
+// (tests/xl_identity.sh)
+int boot_rom_atr_mode;
 #define CART_CMD_MOUNT_ATR_400		0x24	// 400/800: mount the selected ATR for the SIO trap
 #define CART_CMD_BUS_SCAN			0x30	// 400/800: find the bus sample point with the menu's help (bus_scan)
 #define CART_CMD_RESET_FLASH		0xF0
@@ -645,9 +646,10 @@ cleanup:
 /*
  400/800 ATR mode
  ----------------
- A 400/800 can't take the patched OS the XL/XE ATR mode copies into the RAM
- under the OS ROM. Instead the boot ROM traps the ROM OS's own SIO routine
- for D1: (A8PicoCart.asm, "400/800 ATR MODE"; docs/atr-400-800.md). Its trap
+ Every machine, XL/XE included (upstream's XL/XE way, a patched OS copied
+ into the RAM under the OS ROM, is gone: a 400/800 has no such RAM, and
+ programs on an XL/XE may want it): the boot ROM traps the ROM OS's own SIO
+ routine for D1: (A8PicoCart.asm, "400/800 ATR MODE"; docs/atr-400-800.md). Its trap
  code runs in the CCTL window, so here the window must stay served while the
  ATR file is read or written, which takes the flash file system tens of
  microseconds to many milliseconds: core 1 serves the bus (emulate_atr400 in
@@ -1390,7 +1392,7 @@ void __not_in_flash_func(atari_cart_main)()
 	if (SHOW_BUS_TIMING_IN_MENU)
 		show_status_in_menu();
 
-	int cartType = 0, atrMode = 0;
+	int cartType = 0;
 	char curPath[256] = "";
 	char path[256];
 
@@ -1400,8 +1402,8 @@ void __not_in_flash_func(atari_cart_main)()
 	 count to $D5DC, and waits for $D500 = $11 with the number echoed in
 	 $D5DD, re-sending after ~0.5s. A re-send of the command already run (its
 	 answer was missed) is answered again, not run twice: UP_DIR or opening a
-	 folder twice would change the path. Other clients (the XL/XE soft OS, the
-	 XEX loader) never write $D5DE, and it's cleared after each command, so
+	 folder twice would change the path. Other clients (the XEX loader, the
+	 boot ROM's own reboot code) never write $D5DE, and it's cleared after each command, so
 	 for them it's 0: no sequence, as before.
 	*/
 	uint8_t last_seq = 0;
@@ -1410,7 +1412,7 @@ void __not_in_flash_func(atari_cart_main)()
 		cart_d5xx[0xDD] = last_seq;
 		if (SHOW_BUS_TIMING_IN_MENU && cmd_count)
 			show_status_in_menu();
-        int cmd = CALL_ENGINE(emulate_boot_rom, atrMode);
+        int cmd = CALL_ENGINE(emulate_boot_rom, boot_rom_atr_mode);
 
 		uint8_t seq = cart_d5xx[0xDE];
 		if (cart_d5xx[0xDC])
@@ -1460,8 +1462,8 @@ void __not_in_flash_func(atari_cart_main)()
 				strcat(path, "/");
 				strcat(path, entry[n].filename);
 				if (strcasecmp(get_filename_ext(entry[n].filename), "ATR")==0)
-				{	// ATR: the menu then loads the patched OS (XL/XE) or, if
-					// there's no RAM under the OS ROM, sends CART_CMD_MOUNT_ATR_400
+				{	// ATR: the menu then sends CART_CMD_MOUNT_ATR_400 (the SIO
+					// trap, on every machine)
 					cart_d5xx[0x01] = 3;	// ATR
 					cartType = CART_TYPE_ATR;
 				}
@@ -1526,53 +1528,6 @@ void __not_in_flash_func(atari_cart_main)()
 				strcpy((char*)&cart_d5xx[0x02], errorBuf);
 			}
 		}
-		// LOAD PATCHED ATARI OS
-		else if (cmd == CART_CMD_LOAD_SOFT_OS)
-		{
-			int ret = load_file("UNO_OS.ROM");
-			if (!ret) {
-				for (int i=0; i<16384; i++)
-					cart_ram[i] = os_rom[i];
-			}
-			cart_d5xx[0x01] = 0;	// ok
-		}
-		// COPY OS CHUNK
-		else if (cmd == CART_CMD_SOFT_OS_CHUNK)
-		{
-			int n = cart_d5xx[0x00];
-			for (int i=0; i<128; i++)
-				cart_d5xx[0x01+i] = cart_ram[n*128+i];
-		}
-		// READ ATR SECTOR
-		else if (cmd == CART_CMD_READ_ATR_SECTOR)
-		{
-			//uint8_t device = cart_d5xx[0x00];
-			uint16_t sector = (cart_d5xx[0x02] << 8) | cart_d5xx[0x01];
-			uint8_t offset = cart_d5xx[0x03];	// 0 = first 128 byte "page", 1 = second, etc
-			int ret = read_atr_sector(sector, offset, &cart_d5xx[0x02]);
-			cart_d5xx[0x01] = ret;
-		}
-		// WRITE ATR SECTOR
-		else if (cmd == CART_CMD_WRITE_ATR_SECTOR)
-		{
-			//uint8_t device = cart_d5xx[0x00];
-			uint16_t sector = (cart_d5xx[0x02] << 8) | cart_d5xx[0x01];
-			uint8_t offset = cart_d5xx[0x03];	// 0 = first 128 byte "page", 1 = second, etc
-			int ret = write_atr_sector(sector, offset, &cart_d5xx[0x04]);
-			cart_d5xx[0x01] = ret;
-		}
-		// GET ATR HEADER
-		else if (cmd == CART_CMD_ATR_HEADER)
-		{
-			//uint8_t device = cart_d5xx[0x00];
-			if (!&mountedATRs[0].path[0])
-				cart_d5xx[0x01] = 1;
-			else
-			{
-				memcpy(&cart_d5xx[0x02], &mountedATRs[0].atrHeader, 16);
-				cart_d5xx[0x01] = 0;
-			}
-		}
 		// MOUNT ATR FOR THE 400/800 ATR MODE (activated by CART_CMD_ACTIVATE_CART)
 		else if (cmd == CART_CMD_MOUNT_ATR_400)
 		{
@@ -1622,13 +1577,6 @@ void __not_in_flash_func(atari_cart_main)()
 				// ever, so say so instead (the menu lists or shows it)
 				cart_d5xx[0x01] = 1;
 				snprintf((char*)&cart_d5xx[0x02], 31, "Ignored cmd FF n%lu, prev %02lX", (unsigned long)cmd_count, (unsigned long)(cmd_last4 >> 8 & 0xFF));
-			}
-			else if (cartType == CART_TYPE_ATR) {
-				atrMode = 1;
-				int ret = mount_atr(path);
-				if (ret == 0)
-					memcpy(&cart_d5xx[0x02], &mountedATRs[0].atrHeader, 16);
-				cart_d5xx[0x01] = ret;
 			}
 			else if (cartType == CART_TYPE_ATR_400) {
 				diag_in_menu = false;

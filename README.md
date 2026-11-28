@@ -35,21 +35,27 @@
 >   That work is now done after the clock is raised (`memmap_custom.ld`).
 > - It drives RD4/RD5 at 12mA. The 800 pulls them down with 680 ohms
 >   (R108/R109), more than the Pico's default 4mA can hold high comfortably.
-> - **ATR files on a 400/800** (a prototype, not yet run on a real one).
->   The XL/XE ATR mode loads a patched OS into RAM under the OS ROM, which a
->   400/800 doesn't have. There the menu instead has the cart trap the ROM
->   OS's own SIO routine for D1: (through VIMIRQ), with the trap's code in
->   the cart's $D5xx window: no Atari RAM used, 48K free on an 800. The
->   Pico's second core serves the bus while the first reads and writes the
->   ATR. Meant for software that uses the OS's SIO routine (the OS boot,
->   most boot disks, DOS 2.x and MyDOS); not for custom SIO loaders or
->   copy protection. See [docs/atr-400-800.md](docs/atr-400-800.md).
+> - At menu start, on a 400/800, it **scans its bus sample point** with the
+>   menu's help (the menu echoes test reads back) and uses the middle of the
+>   window that works on that machine; the map shows on the menu's row 22.
+>   The menu re-sends any command the cart missed.
+> - **ATR files on every machine, through the OS's own SIO routine.**
+>   Upstream's XL/XE ATR mode loaded a patched OS into the RAM under the OS
+>   ROM, which a 400/800 doesn't have and which XL/XE programs may want. Now
+>   the cart traps the ROM OS's own SIO routine for D1: (through VIMIRQ) on
+>   all machines, with the trap's code in the cart's $D5xx window: no Atari
+>   RAM used, no OS ROM needed in the firmware. The Pico's second core serves
+>   the bus while the first reads and writes the ATR. Meant for software that
+>   uses the OS's SIO routine (the OS boot, most boot disks, DOS 2.x and
+>   MyDOS); custom SIO loaders, fast loaders and copy protection can't be
+>   reached from the cartridge port on any Atari (use an SIO device for
+>   those). On an XL/XE hold OPTION for games that need BASIC off. See
+>   [docs/atr-400-800.md](docs/atr-400-800.md).
 >
-> **Limits.** On a 400/800, ATR only through the OS's SIO (above). A 400 or
-> 800 with the "PHI2 on pin S" modification (or an Incognito/RAMROM board
-> that provides PHI2) is detected as an XL and works as before. If the menu
-> stops at its title with no directory, a quick power off/on currently
-> helps (being worked on). Carts over 128K are unsupported, as upstream.
+> **Limits.** ATR only through the OS's SIO (above). A 400 or 800 with the
+> "PHI2 on pin S" modification (or an Incognito/RAMROM board that provides
+> PHI2) is detected as an XL and works as before. Carts over 128K are
+> unsupported, as upstream.
 >
 > **Testing.** By building; by comparing the XL/XE code instruction by
 > instruction with the original; by running the firmware in an RP2040

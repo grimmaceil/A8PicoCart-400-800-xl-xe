@@ -21,7 +21,5 @@ Any that are missing are skipped. Note that some OS-B files in
 circulation are patched (Xformer's, CRC `3E28A1FE`); they aren't the
 genuine ROM and are ignored.
 
-The cartridge firmware itself needs no Atari ROM. In 400/800 ATR mode it
-uses the OS already in the machine. The XL/XE ATR path uses the Altirra OS
-compiled into the firmware (`osrom.h`, by Avery Lee, used with permission),
-or `UNO_OS.ROM` if you copy one to the cartridge's drive.
+The cartridge firmware itself needs no Atari ROM: its ATR mode, on every
+machine, uses the OS already in the machine's ROM.

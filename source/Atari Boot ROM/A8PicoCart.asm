@@ -23,8 +23,6 @@ CART_CMD_GET_DIR_ENTRY = $2
 CART_CMD_UP_DIR = $3
 CART_CMD_ROOT_DIR = $4
 CART_CMD_SEARCH = $5
-CART_CMD_LOAD_SOFT_OS = $10
-CART_CMD_SOFT_OS_CHUNK = $11
 CART_CMD_MOUNT_ATR_400 = $24
 CART_CMD_BUS_SCAN = $30		; 400/800: the cartridge finds its bus sample point (do_bus_scan)
 CART_CMD_RESET_FLASH = $F0
@@ -51,7 +49,6 @@ WARMSV = $E474				; Warmstart entry point
 CH = $2FC				; Internal hardware value for the last key pressed
 BOOT = $09
 CASINI = $02
-OSROM = $C000
 PORTB = $D301
 NMIEN = $D40E
 PMBASE = $D407
@@ -126,7 +123,6 @@ text_out_x	= $92	// word
 text_out_y	= $94	// word
 text_out_ptr	= $96	// word
 text_out_len	= $98
-cur_chunk	= $99
 
 ; XEX loader stuff from Jon Halliday/FJC
 LoaderAddress	equ $700
@@ -454,16 +450,9 @@ launch_xex
 	
 launch_atr
 	jsr disable_pmg
-	jsr has_ram_under_os
-	bcc launch_atr_400	; no RAM under the OS ROM: a 400/800
-	jsr copy_soft_rom
-	cmp #0
-	beq reboot_atr
-	jmp read_current_directory
-reboot_atr
-	jmp reboot_to_selected_cart
-
-launch_atr_400			; 400/800: the cartridge traps the ROM OS's SIO
+	; every machine, XL/XE too: the cartridge traps the ROM OS's own SIO
+	; (no replacement OS in the RAM under the ROM, which programs may use)
+launch_atr_400
 	lda #CART_CMD_MOUNT_ATR_400
 	jsr wait_for_cart
 	lda $D501
@@ -557,82 +546,6 @@ done
 	rts
 	.endp
 
-.proc	copy_soft_rom
-	lda #CART_CMD_LOAD_SOFT_OS
-	jsr wait_for_cart
-	lda $D501
-	cmp #1	; check for error flag
-	bne read_ok
-	jsr display_error_msg_from_cart
-	lda #1
-	rts
-read_ok
-	; the following is from Appendix 12 of Mapping the Atari (revised), pg218
-swap	php	; save processor status
-	sei	; disable irqs
-	lda NMIEN
-	pha	; save NMIEN
-	lda #0
-	sta NMIEN
-	; set colors
-	mva #$B2 $D017
-	mva #$B2 $D018
-	; switch ROM to RAM
-	LDA PORTB
-	AND #$FE
-	STA PORTB
-	; copy
-
-	mwa #OSROM tmp_ptr
-	mva #0 cur_chunk
-copy_page
-	lda tmp_ptr+1
-	cmp #$D0
-	bne copy_first_half
-	; skip $D000-D800
-	lda #$D8
-	sta tmp_ptr+1
-	lda #$30
-	sta cur_chunk
-copy_first_half
-	lda #$00
-	sta tmp_ptr
-	; fetch the first 128 bytes from the cartridge
-	ldx cur_chunk
-	lda #CART_CMD_SOFT_OS_CHUNK
-	jsr wait_for_cart_p
-	ldy #0
-@	lda $D501,y
-	sta (tmp_ptr),y
-	iny
-	cpy #128
-	bne @-
-	inc cur_chunk
-copy_second_half
-	lda #$80
-	sta tmp_ptr
-	; fetch the next 128 bytes from the cartridge
-	ldx cur_chunk
-	lda #CART_CMD_SOFT_OS_CHUNK
-	jsr wait_for_cart_p
-	ldy #0
-@	lda $D501,y
-	sta (tmp_ptr),y
-	iny
-	cpy #128
-	bne @-
-	inc cur_chunk
-	; move to the next page
-	inc tmp_ptr+1
-	bne copy_page
-	
-enable	pla
-	sta NMIEN
-	plp
-	lda #0
-	rts
-	.endp
-	
 .proc   get_search_string
 	mva #0 search_text_len
 	jmp output
@@ -1243,33 +1156,6 @@ EndWaitCode
 	jmp COLDSV
 	.endp
 
-; C = 1 if PORTB bit 0 switches RAM in under the OS ROM (XL/XE), else 0 (400/800,
-; where PORTB is joystick ports 3/4 and $E000 stays ROM)
-.proc	has_ram_under_os
-	php
-	sei
-	lda #0
-	sta NMIEN
-	lda PORTB
-	pha
-	and #$FE
-	sta PORTB
-	ldx #0
-	lda $E000
-	eor #$FF
-	sta $E000
-	cmp $E000
-	bne @+
-	inx
-@	pla
-	sta PORTB
-	lda #$40
-	sta NMIEN
-	plp
-	cpx #1
-	rts
-	.endp
-
 ; ************************ XEX LOADER ****************************
 
 .proc copy_XEX_loader
@@ -1703,7 +1589,10 @@ LoaderCodeSize	= EndLoaderCode-LoaderCode
 
 ; ************************ 400/800 ATR MODE ****************************
 /*
- A 400/800 has no RAM under its OS ROM, so the XL/XE way (a patched OS copied
+ Every machine uses this now, XL/XE too (the XL OS's SIO, at $C933, wraps
+ the same SIO code at $E971: STACKP, CDEVIC and BUFRLO as in rev. A/B; its
+ deferred VBI halts if TRIG3 no longer matches GINTLK, so AtrRamStub sets
+ GINTLK again). A 400/800 has no RAM under its OS ROM, so the XL/XE way (a patched OS copied
  there) can't work. Instead the cartridge traps the ROM OS's own SIO routine
  for D1:. SIO sends a command frame from CDEVIC; the "serial output needed"
  IRQ for its first byte lands in AtrIrq (VIMIRQ, which every IRQ goes
@@ -1750,7 +1639,9 @@ AtrStubStart
 	opt f+
 
 .proc	AtrRamStub		; cold start, from RAM: hide the cartridge
-	lda #0
+	php			; XL/XE: with I set the OS skips its deferred VBI,
+	sei			; whose TRIG3 = GINTLK check would halt the machine
+	lda #0			; until GINTLK is set again below
 	sta AW_SHOW		; RD5 low
 	ldx #$A0		; RAM at $A000-$BFFF now (an 800 with 48K)?
 	jsr ramtest
@@ -1777,10 +1668,17 @@ AtrStubStart
 	lda #0
 	sta MEMTOP
 	beq done
-noram	lda #1			; nothing there: stay visible, no RAM to conflict with
-	sta AW_SHOW
-done	lda #0
+noram	lda $BFFC		; a ROM there instead (XL/XE BASIC, the 800's right
+	beq done		; slot)? $00, the OS's own cartridge test: keep hidden
+	lda #1			; nothing there (open bus): stay visible, no RAM to
+	sta AW_SHOW		; conflict with
+done	sta WSYNC		; XL/XE: TRIG3 follows RD5, and the OS's VBI halts if
+	sta WSYNC		; it no longer matches GINTLK (a 400/800 doesn't use
+	lda TRIG3		; $03FA)
+	sta GINTLK
+	lda #0
 	sta TRAMSZ		; no cartridge: the OS boots D1:, then runs DOSVEC
+	plp
 	rts
 
 ramtest	stx $05			; Z = 1 if page X holds $55 and $AA

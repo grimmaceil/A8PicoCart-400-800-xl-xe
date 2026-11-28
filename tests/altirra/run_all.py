@@ -12,8 +12,9 @@ The test disk (atrtest.asm) runs its checks twice, the second time after a
 warm start (RESET), and reports through page 6; see atrtest.asm. The "menu"
 runs start from the menu instead (the model answers its commands with a
 directory of one ATR) and press RETURN: on an 800 the menu must take the
-400/800 path and boot the test disk; on an 800XL (if --osdir also holds the
-XL OS rev. 2 or 3) it must take the XL/XE path (CART_CMD_LOAD_SOFT_OS). --games
+400/800 path and boot the test disk; so must an 800XL (if --osdir also holds
+the XL OS rev. 2 or 3), which also runs the test disks with the XL OS: every
+machine uses the SIO trap. --games
 adds boot disks of your own (*.atr in DIR): each runs for 25 seconds and
 passes if every D1: command the trap handled succeeded (a few programs read
 missing sectors on purpose) and leaves a picture of the screen in the run's
@@ -154,6 +155,9 @@ def main():
         if osname == 'OS-B NTSC' or osname == 'OS-A NTSC':
             for mem in ('16K', '32K', '40K'):
                 cases.append(('%s sd %s' % (osname, mem), osname, 'sd', mem, pal))
+    if 'XL OS' in oses:	# an 800XL, 64K, BASIC off: RAM at $A000 once the cart hides
+        for fmt in ('sd', 'ed', 'dd'):
+            cases.append(('800XL XL OS %s' % fmt, 'XL OS', fmt, '48K', False))
     games = sorted(glob.glob(os.path.join(a.games, '*.atr'))) if a.games else []
 
     fails = 0
@@ -181,11 +185,21 @@ def main():
     if 'XL OS' in oses and not (a.only and a.only not in name):
         path, ostype = oses['XL OS']
         d = os.path.join(out, name.replace(' ', '_'))
-        r = run_altirra.run(a.rom, path, 'xl', disks['sd'], mem='64K', done=None, frames=600, timeout=120,
-                            keep=d, menu=True, hardware='800xl', extra_cmds=menu_cmds(a.rom))
+        # the menu reboots with a software cold start, which turns BASIC on
+        # (Altirra's /nobasic acts at power-on) unless OPTION is held: as a
+        # user holds it, turn BASIC off (PORTB bit 1, BASICF) as the ATR
+        # start-up stub runs, or the test's RESET pass would end in BASIC
+        stub = rom_labels(a.rom)['ATRRAMSTUB']
+        r = run_altirra.run(a.rom, path, 'xl', disks['sd'], mem='64K', done=done, frames=6000, timeout=300,
+                            keep=d, menu=True, hardware='800xl',
+                            extra_cmds=menu_cmds(a.rom) + ['bp -n $%04X "e 3f8 1; e d301 ff"' % stub])
+        p = check_testdisk(r, 'sd', '48K')
         cmds = menu_commands(r['log'])
-        p = [] if (0x10 in cmds and 0x24 not in cmds) else             ['menu commands %s: want LOAD_SOFT_OS ($10), no $24' % ' '.join('$%02X' % c for c in cmds)]
-        print('%-28s %s  (menu commands %s)' % (name, 'PASS' if not p else 'FAIL', ' '.join('$%02X' % c for c in cmds)))
+        if 0x00 not in cmds or 0x24 not in cmds[cmds.index(0x00):] or 0x10 in cmds:
+            p.append('menu commands %s: want open ($00), then mount ($24), no $10 (the old XL/XE path)'
+                     % ' '.join('$%02X' % c for c in cmds))
+        print('%-28s %s  (menu commands %s; %d D1: commands)' % (name, 'PASS' if not p else 'FAIL',
+              ' '.join('$%02X' % c for c in cmds), len(r['commands'])))
         for x in p:
             print('    ' + x)
         fails += bool(p)
@@ -195,8 +209,10 @@ def main():
             continue
         path, ostype = oses[osname]
         d = os.path.join(out, name.replace(' ', '_').replace('/', '_'))
-        r = run_altirra.run(a.rom, path, ostype, disks[fmt], mem=mem, pal=pal, done=done,
-                            frames=3000, timeout=150, keep=d)
+        xl = ostype == 'xl'	# (the XL OS's D2: timeout on the real SIO bus takes longer)
+        r = run_altirra.run(a.rom, path, ostype, disks[fmt], mem='64K' if xl else mem, pal=pal, done=done,
+                            frames=6000 if xl else 3000, timeout=300 if xl else 150, keep=d,
+                            hardware='800xl' if xl else '800')
         p = check_testdisk(r, fmt, mem)
         n = len(r['commands'])
         print('%-28s %s  (%d D1: commands)' % (name, 'PASS' if not p else 'FAIL', n))
