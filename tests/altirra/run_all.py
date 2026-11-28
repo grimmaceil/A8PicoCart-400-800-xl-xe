@@ -76,7 +76,8 @@ def menu_commands(log):
 def menu_cmds(rom):
     lab = rom_labels(rom)
     return ['bp -n $%04X "f 2fc L1 0c"' % lab['START.MAIN_LOOP'],	# RETURN on the first item
-            'bp -n $%04X "? @a+$C0000"' % lab['WAIT_FOR_CART']]
+            # every command, where wait_for_cart and wait_for_cart_p meet (A = command)
+            'bp -n $%04X "? @a+$C0000"' % lab.get('WFC_GO', lab['WAIT_FOR_CART'])]
 
 
 def check_testdisk(r, fmt, mem):

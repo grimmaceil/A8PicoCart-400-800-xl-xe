@@ -124,6 +124,7 @@ void atari_cart_usb_mode(void)
 
 bool ras_mode = false;				// set once by measure_bus_timing()
 uint32_t ras_sample_delay = 0;		// core cycles from a pin S fall to the bus sample
+uint32_t ras_late_delay = 0;		// ... the latest a late select is still looked for (set_ras_delay)
 uint32_t measured_s_low = 0, measured_s_period = 0;	// raw measurement, for debugging
 
 #define CALL_ENGINE(name, ...)	(ras_mode ? name##_ras(__VA_ARGS__) : name(__VA_ARGS__))
@@ -163,6 +164,7 @@ char errorBuf[40];
 #define CART_CMD_WRITE_ATR_SECTOR	0x22
 #define CART_CMD_ATR_HEADER			0x23
 #define CART_CMD_MOUNT_ATR_400		0x24	// 400/800: mount the selected ATR for the SIO trap
+#define CART_CMD_BUS_SCAN			0x30	// 400/800: find the bus sample point with the menu's help (bus_scan)
 #define CART_CMD_RESET_FLASH		0xF0
 #define CART_CMD_NO_CART			0xFE
 #define CART_CMD_ACTIVATE_CART  	0xFF
@@ -693,7 +695,7 @@ volatile uint32_t atr_go_seq;	// core 1 counts AW_GO writes; core 0 answers the 
 
 #define BUS_CYCLE_VARS \
 	const uint32_t ras_delay = ras_sample_delay; \
-	const uint32_t ras_late = ras_sample_delay + BUS_SAMPLE_LATE_CYCLES; \
+	const uint32_t ras_late = ras_late_delay; \
 	bool fell = false;		/* this cycle's PHI2 fall already seen */ \
 	uint32_t t_fall = 0;	/* SysTick at that fall */
 
@@ -833,6 +835,21 @@ void emulate_cartridge(int cartType) {
 }
 
 /*
+ The latest point in the cycle a late select (BUS_SAMPLE_LATE_CYCLES) is still
+ looked for: a read found later than this can't be answered before PHI2
+ falls (~30 cycles to the data, plus the 6502's setup time).
+*/
+#define BUS_LATE_BEFORE_END	45
+static uint32_t ras_late_limit(void) { return measured_s_period > BUS_LATE_BEFORE_END ? measured_s_period - BUS_LATE_BEFORE_END : 0; }
+
+static void set_ras_delay(uint32_t delay)
+{
+	ras_sample_delay = delay;
+	ras_late_delay = delay + BUS_SAMPLE_LATE_CYCLES;
+	if (ras_late_delay > ras_late_limit()) ras_late_delay = ras_late_limit() > delay ? ras_late_limit() : delay;
+}
+
+/*
  Measure pin S (PHI2 on XL/XE, RASTIME on a stock 400/800): average low time
  and period over MEASURE_CYCLES bus cycles, in core clock cycles, timed with
  SysTick, plus the shortest and longest low time (a short minimum would mean
@@ -945,7 +962,7 @@ void __not_in_flash_func(measure_bus_timing)(uint32_t settle_ms)
 	}
 	bus_timing_t t = bus_timing_classify(measured_s_low, measured_s_period);
 	ras_mode = t.ras_mode;
-	ras_sample_delay = t.sample_delay;
+	set_ras_delay(t.sample_delay);
 }
 
 /*
@@ -960,8 +977,10 @@ void __not_in_flash_func(measure_bus_timing)(uint32_t settle_ms)
  the Pico's boot to the menu being served.
  Once commands have come, the command log, which the menu shows when it draws
  its title again (RESET), e.g.
-     R37 n12 02 02 01 04
- n12 = commands since power-on, then the last four, the newest last.
+     R37 n12 r1 d0 01 02
+ n12 = commands since power-on; r1 = commands the menu had to send again;
+ d0 = of those, ones already run (only the answer was lost); then the last
+ two commands, the newest last.
 */
 #ifndef SHOW_BUS_TIMING_IN_MENU
 #define SHOW_BUS_TIMING_IN_MENU 1
@@ -969,6 +988,8 @@ void __not_in_flash_func(measure_bus_timing)(uint32_t settle_ms)
 
 uint32_t cmd_count;		// commands received since power-on (kept over a watchdog reboot)
 uint32_t cmd_last4;		// the last four command bytes, the newest in the low byte
+uint32_t cmd_resends;	// commands the menu had to send again (no answer in ~0.5s)
+uint32_t cmd_dups;		// ... of them, ones already run (only the answer was missed)
 
 static uint8_t atascii_to_internal(char c)
 {
@@ -996,10 +1017,9 @@ static void show_status_in_menu(void)
 			(unsigned long)(measured_stable ? measured_early_low : (measured_tries < 99 ? measured_tries : 99)),
 			(unsigned long)measured_at_ms);
 	else
-		snprintf(text, sizeof text, "%c%lu n%lu %02lX %02lX %02lX %02lX", ras_mode ? 'R' : 'X',
-			(unsigned long)measured_s_low, (unsigned long)cmd_count,
-			(unsigned long)(cmd_last4 >> 24 & 0xFF), (unsigned long)(cmd_last4 >> 16 & 0xFF),
-			(unsigned long)(cmd_last4 >> 8 & 0xFF), (unsigned long)(cmd_last4 & 0xFF));
+		snprintf(text, sizeof text, "%c%lu s%lu n%lu r%lu d%lu %02lX", ras_mode ? 'R' : 'X',
+			(unsigned long)measured_s_low, (unsigned long)ras_sample_delay, (unsigned long)cmd_count,
+			(unsigned long)cmd_resends, (unsigned long)cmd_dups, (unsigned long)(cmd_last4 & 0xFF));
 	size_t n = strlen(text);
 	for (size_t k = 0; k < gap; k++)
 		boot_rom[at + k] = atascii_to_internal(k < n ? text[k] : ' ');
@@ -1161,6 +1181,168 @@ static void cmd_done(void)
 	watchdog_hw->scratch[0] = 0;
 }
 
+/*
+ Bus timing scan (400/800, CART_CMD_BUS_SCAN): the RAS-mode sample point,
+ found on the machine itself rather than from the pin S measurement alone.
+ The menu runs a loop in RAM (A8PicoCart.asm, ScanLoop) that reads a pattern
+ from the CCTL window ($D5A0-$D5AF) and from the cartridge ROM ($BF00-$BF0F)
+ and writes each byte straight back ($D5B0+i and $D5C0+i). The cartridge
+ knows what the 6502 should have read, so each echo is a check of a read and
+ a write cycle. Here the sample point steps through SCAN_STEPS delays after
+ the pin S fall, SCAN_STEP_CYCLES bus cycles each, counting good echoes; the
+ new sample point is the middle of the widest run of delays with (nearly)
+ the best count. Then $D5D0 = $A5 ends the menu's loop, and $D560 holds a
+ map of the scan for the menu to show:
+     45 ...+++####*#####++.... 107
+ one character per delay: '#' as good as the best, '+' over 90%, '-' over
+ 10%, '.' the rest, '*' the chosen one.
+ It starts with SCAN_WARMUP_CYCLES at the old sample point, for the menu to
+ finish the command's handshake and start its loop. The delays scanned go
+ from the sample point in use (never earlier: see bus_scan) to
+ SCAN_LAST_BEFORE_END cycles before the cycle ends.
+*/
+#define SCAN_STEPS			32		// at most: from the old minimum to SCAN_LAST_BEFORE_END
+#define SCAN_STEP			2		// core cycles between delays
+#define SCAN_LAST_BEFORE_END	55	// the last delay: this many cycles before the cycle ends.
+									// Later, a read can't be answered in time and the
+									// cart misframes cycles and drives RAM cycles (rp2040js)
+#define SCAN_STEP_CYCLES	16384	// bus cycles per delay (~9ms)
+#define SCAN_WARMUP_CYCLES	16384
+#define SCAN_PAT_CCTL		0xA0	// $D5A0-$D5AF: pattern; echoes to $D5B0+i
+#define SCAN_ECHO_CCTL		0xB0
+#define SCAN_PAT_ROM		0x1F00	// $BF00-$BF0F in the menu ROM: pattern; echoes to $D5C0+i
+#define SCAN_ECHO_ROM		0xC0
+#define SCAN_DONE			0xD0	// $D5D0 = $A5: the scan is over
+#define SCAN_MAP			0x60	// $D560: the map, 40 characters
+uint32_t scan_ok[SCAN_STEPS];
+uint32_t scan_first, scan_chosen;	// for the banner
+
+static uint8_t scan_pattern(int i) { return (uint8_t)(0x5A ^ (i * 0x3B)); }
+
+// a read answered: keep driving until pin S falls (as WAIT_PHI2_LOW)
+#define SCAN_END_OF_READ() do { \
+	while (gpio_get_all() & PHI2_GPIO_MASK) ; \
+	t_fall = systick_hw->cvr; fell = true; \
+	SET_DATA_MODE_IN; \
+} while (0)
+
+// returns the steps scanned: it stops SCAN_PAST_EDGE steps after the echoes
+// fall below half the best so far (past the eye's late edge, where the cart
+// can misframe cycles and drive RAM cycles: rp2040js, td=130, 12 steps past)
+#define SCAN_PAST_EDGE	2
+static int __no_inline_not_in_flash_func(bus_scan_loop)(uint32_t first, int steps, uint32_t base, uint32_t limit)
+{
+	uint32_t best_so_far = 0, past_edge = 0;
+	for (int i = 0; i < 16; i++)
+		cart_d5xx[SCAN_PAT_CCTL + i] = scan_pattern(i);
+	for (int i = 0; i < SCAN_STEPS; i++)
+		scan_ok[i] = 0;
+	uint32_t irq = save_and_disable_interrupts();
+	uint32_t delay = base, late = base + BUS_SAMPLE_LATE_CYCLES;
+	uint32_t left = SCAN_WARMUP_CYCLES, pins, t_fall = 0;
+	int step = -1;
+	bool fell = false;
+	while (1) {
+		if (!fell) { while (gpio_get_all() & PHI2_GPIO_MASK) ; t_fall = systick_hw->cvr; }
+		fell = false;
+		if (--left == 0) {
+			if (step >= 0) {
+				if (scan_ok[step] > best_so_far) best_so_far = scan_ok[step];
+				else if (scan_ok[step] * 2 < best_so_far && ++past_edge >= SCAN_PAST_EDGE) { step++; break; }
+			}
+			if (++step == steps)
+				break;
+			delay = first + step * SCAN_STEP;
+			late = delay + BUS_SAMPLE_LATE_CYCLES;
+			if (late > limit) late = limit;
+			left = SCAN_STEP_CYCLES;
+		}
+		// as WAIT_PHI2_HIGH in RAS mode, with this step's delay
+		while (((t_fall - systick_hw->cvr) & SYSTICK_MASK) < delay) ;
+		pins = gpio_get_all();
+		if ((pins & BUS_SELECT_MASK) == BUS_SELECT_MASK)
+			while (((pins = gpio_get_all()) & BUS_SELECT_MASK) == BUS_SELECT_MASK &&
+			       ((t_fall - systick_hw->cvr) & SYSTICK_MASK) < late) ;
+		if (!(pins & CCTL_GPIO_MASK)) {
+			uint8_t addr = pins & 0xFF;
+			if (pins & RW_GPIO_MASK) {
+				SET_DATA_MODE_OUT;
+				gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)cart_d5xx[addr]) << 13);
+				SCAN_END_OF_READ();
+			}
+			else {
+				uint32_t p1 = pins, p2 = pins;
+				while ((pins = gpio_get_all()) & PHI2_GPIO_MASK) { p2 = p1; p1 = pins; }
+				t_fall = systick_hw->cvr; fell = true;
+				uint8_t data = (p2 & DATA_GPIO_MASK) >> 13;
+				if (step >= 0) {
+					if ((addr & 0xF0) == SCAN_ECHO_CCTL) {
+						if (data == cart_d5xx[SCAN_PAT_CCTL + (addr & 15)]) scan_ok[step]++;
+					}
+					else if ((addr & 0xF0) == SCAN_ECHO_ROM) {
+						if (data == boot_rom[SCAN_PAT_ROM + (addr & 15)]) scan_ok[step]++;
+					}
+				}
+			}
+		}
+		else if (!(pins & S5_GPIO_MASK)) {
+			SET_DATA_MODE_OUT;
+			gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)boot_rom[pins & ADDR_GPIO_MASK]) << 13);
+			SCAN_END_OF_READ();
+		}
+	}
+	restore_interrupts(irq);
+	return step;
+}
+
+// Returns the new sample delay (or the old one, if the menu didn't take part)
+static uint32_t bus_scan(void)
+{
+	uint32_t base = ras_sample_delay;
+	// never earlier than the sample point in use: earlier, the address and
+	// selects may not have settled, and the cart would drive RAM cycles
+	// (rp2040js, tads=200), which could crash the 6502 running ScanLoop
+	uint32_t first = base;
+	uint32_t last = measured_s_period - SCAN_LAST_BEFORE_END;
+	if (last < first) last = first;
+	int steps = (last - first) / SCAN_STEP + 1;
+	if (steps > SCAN_STEPS) steps = SCAN_STEPS;
+	steps = bus_scan_loop(first, steps, base, ras_late_limit());
+
+	uint32_t best = 0;
+	for (int i = 0; i < steps; i++)
+		if (scan_ok[i] > best) best = scan_ok[i];
+	// the widest run of steps within 1/256 of the best
+	int run_start = -1, best_start = -1, best_len = 0;
+	for (int i = 0; i <= steps; i++) {
+		bool good = i < steps && best > 0 && scan_ok[i] + best / 256 >= best;
+		if (good && run_start < 0) run_start = i;
+		if (!good && run_start >= 0) {
+			if (i - run_start > best_len) { best_len = i - run_start; best_start = run_start; }
+			run_start = -1;
+		}
+	}
+	uint32_t chosen = base;
+	int chosen_step = -1;
+	if (best >= 64 && best_len > 0) {	// (64: the menu's loop ran)
+		chosen_step = best_start + best_len / 2;
+		chosen = first + chosen_step * SCAN_STEP;
+	}
+	char map[SCAN_STEPS + 1];
+	for (int i = 0; i < steps; i++)
+		map[i] = i == chosen_step ? '*' : best == 0 ? '?' : scan_ok[i] + best / 256 >= best ? '#' :
+			scan_ok[i] * 10 >= best * 9 ? '+' : scan_ok[i] * 10 >= best ? '-' : '.';
+	map[steps] = 0;
+	memset(&cart_d5xx[SCAN_MAP], ' ', 40);
+	char line[48];
+	int n = snprintf(line, sizeof line, "%2lu %s %lu", (unsigned long)first, map,
+		(unsigned long)(first + (steps - 1) * SCAN_STEP));
+	memcpy(&cart_d5xx[SCAN_MAP], line, n < 40 ? n : 40);
+	scan_first = first;
+	scan_chosen = chosen;
+	return chosen;
+}
+
 void __not_in_flash_func(atari_cart_main)()
 {
 	// RD4/RD5 are already outputs (atari_cart_power_on): re-initialising them
@@ -1195,43 +1377,68 @@ void __not_in_flash_func(atari_cart_main)()
 
 	// XL/XE PHI2 or 400/800 RASTIME on cartridge pin S?
 	measure_bus_timing(power_on ? MEASURE_SETTLE_MS : 0);
+
+	// All of the cart's own set-up before the menu is served, so the menu's
+	// first command finds nothing heavy left to do: with RD5 high from
+	// power-on the OS needs the menu ROM only at its cartridge check (~329ms
+	// after the 6502 starts), and this takes a few ms
+	memcpy(__ram_deferred_start__, __ram_deferred_source__, __ram_deferred_end__ - __ram_deferred_start__);
+	memset(cart_ram, 0, sizeof(cart_ram));
+	if (!fatfs_is_mounted())
+		mount_fatfs_disk();
+	measured_at_ms = to_ms_since_boot(get_absolute_time());	// (the banner's tN: menu served)
 	if (SHOW_BUS_TIMING_IN_MENU)
 		show_status_in_menu();
-
-	if (diag) {
-		// the menu's pending command gets this as its error (read at $D502)
-		cart_d5xx[0x01] = 1;
-		if ((diag & ~DIAG_MAGIC_MASK) == DIAG_FAULT)
-			snprintf((char*)&cart_d5xx[0x02], 31, "Pico fault PC %08lX cmd %02lX", (unsigned long)diag_pc, (unsigned long)(cmd_last4 & 0xFF));
-		else
-			snprintf((char*)&cart_d5xx[0x02], 31, "Pico stalled in cmd %02lX n%lu", (unsigned long)(cmd_last4 & 0xFF), (unsigned long)cmd_count);
-	}
 
 	int cartType = 0, atrMode = 0;
 	char curPath[256] = "";
 	char path[256];
 
-	bool ram_ready = false;
+	/*
+	 The menu's command handshake (A8PicoCart.asm, WaitCode): with each
+	 command it writes a sequence number to $D5DE (never 0) and the re-send
+	 count to $D5DC, and waits for $D500 = $11 with the number echoed in
+	 $D5DD, re-sending after ~0.5s. A re-send of the command already run (its
+	 answer was missed) is answered again, not run twice: UP_DIR or opening a
+	 folder twice would change the path. Other clients (the XL/XE soft OS, the
+	 XEX loader) never write $D5DE, and it's cleared after each command, so
+	 for them it's 0: no sequence, as before.
+	*/
+	uint8_t last_seq = 0;
     while (1) {
 		cmd_done();
+		cart_d5xx[0xDD] = last_seq;
 		if (SHOW_BUS_TIMING_IN_MENU && cmd_count)
 			show_status_in_menu();
         int cmd = CALL_ENGINE(emulate_boot_rom, atrMode);
+
+		uint8_t seq = cart_d5xx[0xDE];
+		if (cart_d5xx[0xDC])
+			cmd_resends++;
+		cart_d5xx[0xDE] = cart_d5xx[0xDC] = 0;
+		if (seq && seq == last_seq) {
+			cmd_dups++;
+			continue;
+		}
+		last_seq = seq;
+
+		if (diag) {
+			// after a watchdog reboot: the menu's (re-sent) command gets what
+			// went wrong as its error, read at $D502, instead of running
+			cart_d5xx[0x01] = 1;
+			if ((diag & ~DIAG_MAGIC_MASK) == DIAG_FAULT)
+				snprintf((char*)&cart_d5xx[0x02], 31, "Pico fault PC %08lX cmd %02lX", (unsigned long)diag_pc, (unsigned long)(cmd_last4 & 0xFF));
+			else
+				snprintf((char*)&cart_d5xx[0x02], 31, "Pico stalled in cmd %02lX n%lu", (unsigned long)(cmd_last4 & 0xFF), (unsigned long)cmd_count);
+			diag = 0;
+			continue;
+		}
 
 		cmd_count++;
 		cmd_last4 = cmd_last4 << 8 | (cmd & 0xFF);
 		// formatting the flash takes minutes, and ACTIVATE_CART never comes back
 		if (cmd != CART_CMD_RESET_FLASH && cmd != CART_CMD_ACTIVATE_CART)
 			cmd_watch(cmd);
-
-		// The rest of the RAM set-up waits for the menu's first command, so
-		// the menu ROM is served as early as possible after power-on. The
-		// Atari is polling $D500 meanwhile; no deferred code runs before this.
-		if (!ram_ready) {
-			memcpy(__ram_deferred_start__, __ram_deferred_source__, __ram_deferred_end__ - __ram_deferred_start__);
-			memset(cart_ram, 0, sizeof(cart_ram));
-			ram_ready = true;
-		}
 
         // OPEN ITEM n
         if (cmd == CART_CMD_OPEN_ITEM) 
@@ -1382,6 +1589,22 @@ void __not_in_flash_func(atari_cart_main)()
 				cart_d5xx[0x01] = 1;	// error
 				strcpy((char*)&cart_d5xx[0x02], ret == 3 ? "Bad ATR file" : ret == 4 ? "No 400/800 ATR code in ROM" : "Can't open ATR file");
 			}
+		}
+		// BUS TIMING SCAN (400/800): the menu runs its echo loop meanwhile
+		else if (cmd == CART_CMD_BUS_SCAN)
+		{
+			memset(&cart_d5xx[SCAN_MAP], ' ', 40);
+			if (ras_mode) {
+				// the scan serves cart_d5xx: it answers the handshake itself
+				cart_d5xx[0x00] = 0x11;
+				cart_d5xx[0xDD] = last_seq;
+				cart_d5xx[SCAN_DONE] = 0;
+				cmd_done();
+				set_ras_delay(bus_scan());
+			}
+			else
+				memcpy(&cart_d5xx[SCAN_MAP], "XL/XE: PHI2 timing, no scan", 27);
+			cart_d5xx[SCAN_DONE] = 0xA5;
 		}
 		// RESET FLASH FS (when boot with joystick 0 fire pressed)
 		else if (cmd == CART_CMD_RESET_FLASH)

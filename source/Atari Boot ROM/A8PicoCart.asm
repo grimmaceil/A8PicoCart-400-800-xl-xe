@@ -26,6 +26,7 @@ CART_CMD_SEARCH = $5
 CART_CMD_LOAD_SOFT_OS = $10
 CART_CMD_SOFT_OS_CHUNK = $11
 CART_CMD_MOUNT_ATR_400 = $24
+CART_CMD_BUS_SCAN = $30		; 400/800: the cartridge finds its bus sample point (do_bus_scan)
 CART_CMD_RESET_FLASH = $F0
 CART_CMD_NO_CART = $FE
 CART_CMD_ACTIVATE_CART = $FF
@@ -90,9 +91,15 @@ GRACTL	equ $D01D
 
 sm_ptr = $58				; screen memory
 search_string = $600
-wait_for_cart = $620			; routine copied here
 reboot_to_selected_cart = $630		; routine copied here
 reboot_to_atr400 = $640			; routine copied here
+WaitCodeAddress = $680			; wait_for_cart and wait_for_cart_p (WaitCode) copied here
+WFC_CMD = $6F0				; wait_for_cart's state (page 6 survives RESET)
+WFC_PARAM = $6F1
+WFC_HASP = $6F2				; 1: write WFC_PARAM to $D500 with each send
+WFC_SEQ = $6F3				; this command's sequence number (never 0)
+WFC_TRY = $6F4				; 0 = first send, then re-sends
+WFC_RESENDS = $6F5			; re-sends since the menu started
 
 PMBuffer = $800
 Player0Data = $A00
@@ -264,6 +271,7 @@ patch_boot
 	jsr copy_reboot_to_selected_cart
 	jsr setup_pmg
 	jsr init_joystick
+	jsr do_bus_scan
 	
 ; check for trigger pressed on startup to reset flash on cartridge
 	lda Trig0
@@ -400,10 +408,9 @@ return_pressed
 	bne return_pressed_ok	; check for empty dir
 	jmp main_loop
 return_pressed_ok
-	lda cur_item
-	sta $D500
+	ldx cur_item
 	lda #CART_CMD_OPEN_ITEM
-	jsr wait_for_cart
+	jsr wait_for_cart_p
 
 	lda $D501 ; look at return code from cart
 	cmp #0
@@ -591,10 +598,9 @@ copy_first_half
 	lda #$00
 	sta tmp_ptr
 	; fetch the first 128 bytes from the cartridge
-	lda cur_chunk
-	sta $D500
+	ldx cur_chunk
 	lda #CART_CMD_SOFT_OS_CHUNK
-	jsr wait_for_cart
+	jsr wait_for_cart_p
 	ldy #0
 @	lda $D501,y
 	sta (tmp_ptr),y
@@ -606,10 +612,9 @@ copy_second_half
 	lda #$80
 	sta tmp_ptr
 	; fetch the next 128 bytes from the cartridge
-	lda cur_chunk
-	sta $D500
+	ldx cur_chunk
 	lda #CART_CMD_SOFT_OS_CHUNK
-	jsr wait_for_cart
+	jsr wait_for_cart_p
 	ldy #0
 @	lda $D501,y
 	sta (tmp_ptr),y
@@ -750,9 +755,9 @@ next_entry
 	lda dir_entry
 	cmp num_dir_entries
 	beq end_of_page
-	sta $D500
+	tax			; (the entry number goes to $D500)
 	lda #CART_CMD_GET_DIR_ENTRY ; request from mcu
-	jsr wait_for_cart
+	jsr wait_for_cart_p
 	
 ; output the directory entry
 	mva ypos text_out_y
@@ -1071,24 +1076,129 @@ endoftext
 	rts
 	.endp
 
-.proc	copy_wait_for_cart
-	ldy #.len[WaitForCartCode]
-@
-	lda WaitForCartCode-1,y
-	sta wait_for_cart-1,y
+/*
+ Bus timing scan: on a 400/800 the cartridge times each bus cycle from pin S
+ (RASTIME) and samples the bus a set delay later. Here it finds the best
+ delay on this machine: while it steps the delay, ScanLoop (in RAM, with
+ IRQs and NMIs off) reads a pattern from $D5A0-$D5AF and from $BF00-$BF0F
+ and writes each byte back ($D5B0+i, $D5C0+i), so the cartridge sees what
+ the 6502 got. It stops when $D5D0 reads $A5, and the cartridge's map of the
+ scan ($D560, 40 characters) goes on row 22. On an XL/XE it ends at once.
+*/
+.proc	do_bus_scan
+	ldy #.len[ScanLoopCode]
+@	lda ScanLoopCode-1,y
+	sta search_string-1,y	; (free until a search)
 	dey
 	bne @-
+	lda #CART_CMD_BUS_SCAN
+	jsr wait_for_cart
+	sei
+	lda #0
+	sta NMIEN
+	jsr search_string	; ScanLoopCode, until the cartridge says done
+	lda #$40		; the OS's VBI back on
+	sta NMIEN
+	cli
+	mva #0 text_out_x
+	mva #22 text_out_y
+	mwa #$D560 text_out_ptr
+	mva #40 text_out_len
+	jsr output_text
 	rts
 	.endp
-	
-; cmd is in Accumulator
-.proc WaitForCartCode
-	sta $D5DF	; send cmd to the cart
-@	lda $D500
-	cmp #$11	; wait for the cart to signal it's back
+
+; position independent: copied to RAM
+.proc	ScanLoopCode
+scan	ldx #15
+loop	lda $D5A0,x
+	sta $D5B0,x
+	lda $BF00,x
+	sta $D5C0,x
+	dex
+	bpl loop
+	lda $D5D0
+	cmp #$A5
+	bne scan
+	rts
+	.endp
+
+.proc	copy_wait_for_cart
+	ldy #[EndWaitCode-WaitCode]
+@
+	lda WaitCodeStart-1,y
+	sta WaitCodeAddress-1,y
+	dey
 	bne @-
+	; carry on from the cartridge's last sequence number, so a command after
+	; a RESET (or a cold start with the cart still powered) is never taken
+	; for a re-send of an old one
+	lda $D5DD
+	sta WFC_SEQ
+	mva #0 WFC_RESENDS
 	rts
 	.endp
+
+/*
+ The command handshake, run from RAM (the cartridge stops answering while it
+ works on a command). wait_for_cart: A = command. wait_for_cart_p: A =
+ command, X = its parameter, written to $D500 with each send.
+ Each command gets a sequence number in $D5DE ($D5DC = the re-send count);
+ the cartridge echoes the last one it ran in $D5DD and doesn't run a re-sent
+ one twice. If $D500 = $11 with the echo doesn't come within ~0.5s, the
+ command is sent again: a missed $D5DF write no longer hangs the menu.
+*/
+WaitCodeStart
+	opt f-
+	org WaitCodeAddress
+	opt f+
+WaitCode
+wait_for_cart
+	ldy #0
+	beq wfc_go		; (always)
+wait_for_cart_p
+	ldy #1
+wfc_go	sta WFC_CMD
+	stx WFC_PARAM
+	sty WFC_HASP
+	mva #0 WFC_TRY
+	inc WFC_SEQ
+	bne wfc_send
+	inc WFC_SEQ		; 0 means "no sequence number"
+wfc_send
+	lda WFC_HASP
+	beq @+
+	lda WFC_PARAM
+	sta $D500
+@	lda WFC_TRY
+	sta $D5DC
+	lda WFC_SEQ
+	sta $D5DE
+	lda WFC_CMD
+	sta $D5DF		; send cmd to the cart
+	ldx #0
+	ldy #0			; 65536 polls, ~0.5s
+wfc_poll
+	lda $D500
+	cmp #$11		; wait for the cart to signal it's back
+	bne wfc_next
+	lda $D5DD
+	cmp WFC_SEQ		; ... having run this command
+	beq wfc_done
+wfc_next
+	dey
+	bne wfc_poll
+	dex
+	bne wfc_poll
+	inc WFC_TRY
+	inc WFC_RESENDS
+	jmp wfc_send
+wfc_done
+	rts
+EndWaitCode
+	opt f-
+	org WaitCodeStart + [EndWaitCode-WaitCode]
+	opt f+
 
 .proc	copy_reboot_to_selected_cart
 	ldy #.len[RebootToSelectedCartCode]
@@ -1810,6 +1920,11 @@ AtrWinCodeEnd
 	opt f-
 	org AtrWinStart + $100
 	opt f+
+
+; $BF00: pattern for the bus timing scan (do_bus_scan); none of $00, $FF or
+; the bytes an undriven bus would show
+ScanPatternROM
+	.byte $5A, $61, $2C, $EB, $B6, $7D, $38, $C7, $82, $49, $14, $D3, $9E, $A5, $60, $2F
 
 
 ; ************************ CARTRIDGE CONTROL BLOCK *****************

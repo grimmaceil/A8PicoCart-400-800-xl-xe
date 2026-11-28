@@ -11,7 +11,7 @@ OLD="${2:-../../build/baseline/a8_pico_cart.uf2}"
 [ -f bootrom.ts ] || curl -fsSL -o bootrom.ts https://raw.githubusercontent.com/wokwi/rp2040js/main/demo/bootrom.ts
 PAL=$(node -e 'console.log(1e9/1773447)')
 fails=0
-run() { node bus_sim.mjs "$@" || { echo "  ^^^ UNEXPECTED RESULT"; fails=$((fails+1)); }; echo; }
+run() { node --max-old-space-size=4096 bus_sim.mjs "$@" || { echo "  ^^^ UNEXPECTED RESULT"; fails=$((fails+1)); }; echo; }
 
 echo "### this firmware"
 # RD5 high first thing in main(), and kept high until the menu is served;
@@ -33,6 +33,12 @@ run "$NEW" ras expect-pass "$NEWMAP" clockstart=150 readyby=300 rd5by=1 reset=po
 run "$NEW" ras expect-pass "$NEWMAP" clockstart=2000 readyonly readyby=300 rd5by=1 reset=por
 # a misread command byte that would switch the cart off ($FF with nothing chosen)
 run "$NEW" ras expect-pass "$NEWMAP" badcmd
+# the menu's bus timing scan: the cart finds its sample point with the menu
+# echoing reads back; it must never drive RAM cycles, even past the eye's edge
+run "$NEW" ras expect-pass "$NEWMAP" scan maxms=600
+run "$NEW" ras expect-pass "$NEWMAP" scan maxms=600 td=130
+run "$NEW" ras expect-pass "$NEWMAP" scan maxms=600 tads=200
+run "$NEW" xl expect-pass "$NEWMAP" scan maxms=600
 if [ -f flashfs.img ]; then
 	echo "### the menu's first commands against a real flash file system (tests/run_tests.sh builds flashfs.img)"
 	run "$NEW" ras expect-pass "$NEWMAP" fs=flashfs.img dirtest=3:ALPHA.CAR reset=por

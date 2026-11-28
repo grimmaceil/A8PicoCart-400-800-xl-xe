@@ -282,6 +282,30 @@ add({ addr: 0xd5df, region: 'cctl', rw: 0, data: 0x04 });
 for (let i = 0; i < 4000; i++) add({ addr: 0xd500, region: 'cctl', rw: 1, poll: 0x11 });
 // 5. and the menu ROM still reads correctly afterwards
 for (let i = 0; i < 32; i++) cartRead(rnd() & 0x1fff);
+// scan: the menu's bus timing scan (CART_CMD_BUS_SCAN, then ScanLoop in RAM):
+// each echo write carries what the cart drove in the read before it, so a
+// bad sample point shows as a bad echo, as on the real machine
+if (opts.includes('scan')) {
+	command(0x30, 400);
+	const ramr = (n) => { for (let j = 0; j < n; j++) add({ addr: 0x0600 + (j & 0x1f), region: 'ram', rw: 1 }); };
+	const echo = (readAddr, region, writeAddr) => {
+		const w = { addr: writeAddr, region: 'cctl', rw: 0, data: 0 };
+		add({ addr: readAddr, region, rw: 1, cartread: true, capture: w });
+		ramr(3);
+		add({ addr: writeAddr, region: 'cctl', rw: 1, cartread: true });	// STA abs,X's dummy read
+		add(w);
+	};
+	for (let loop = 0; loop < 1460; loop++) {	// > (16384 + 32 * 16384) bus cycles
+		for (let i = 15; i >= 0; i--) {
+			ramr(3); echo(0xd5a0 + i, 'cctl', 0xd5b0 + i);
+			ramr(3); echo(0xbf00 + i, 's5', 0xd5c0 + i);
+			ramr(5);
+		}
+		ramr(3); add({ addr: 0xd5d0, region: 'cctl', rw: 1, cartread: true }); ramr(5);
+	}
+	add({ addr: 0xd5d0, region: 'cctl', rw: 1, expect: 0xa5, what: 'scan done ($D5D0 = $A5)' });
+	for (let i = 0; i < 32; i++) cartRead(rnd() & 0x1fff);
+}
 // badcmd: ACTIVATE_CART ($FF) with no cart chosen and no NO_CART before it,
 // as a misread command byte would be: the cart must stay and say so
 if (opts.includes('badcmd')) {
@@ -415,6 +439,8 @@ while (sim.clock.nanos < maxNanos) {
 	while (kStart !== Infinity && t >= checkTimes(nextCheck.k)[nextCheck.stage]) {
 		const k = nextCheck.k, c = cycleAt(k), stage = nextCheck.stage, d = driven();
 		if (k - kStart >= script.length) break;
+		// scan: what the 6502 got in this read is what it writes back
+		if (c.capture && stage === 1) c.capture.data = d.oe === 0xff ? d.val : garbage(k, 3) & 0xff;
 		if (c.expect !== undefined && stage > 0) {
 			if (d.oe === 0xff && d.val === c.expect) results.readsOk++;
 			else { results.readsBad++; fail(`cycle ${k - kStart} ${c.what}: ${stage === 1 ? 'before' : 'after'} PHI2 fall data ${d.oe === 0xff ? '$' + d.val.toString(16) : 'not driven (oe ' + d.oe.toString(2) + ')'}, want $${c.expect.toString(16)}`); }
@@ -427,7 +453,7 @@ while (sim.clock.nanos < maxNanos) {
 				results.pollCycles++;
 				if (d.oe === 0xff && d.val === c.poll) { pollDone.add(g); results.pollAnswered = true; }
 			} else if (!(d.oe === 0xff && d.val === c.poll)) { results.pollBad++; fail(`cycle ${k - kStart} poll $d500 after ready: oe ${d.oe.toString(2)} val $${d.val.toString(16)}`); }
-		} else if (c.expect === undefined && c.poll === undefined && stage === 0 && d.oe !== 0) {
+		} else if (c.expect === undefined && c.poll === undefined && !c.cartread && stage === 0 && d.oe !== 0) {
 			results.contention++;
 			fail(`cycle ${k - kStart} ${c.rw ? 'read' : 'write'} $${c.addr.toString(16)} (${c.region}): cart drives the bus (oe ${d.oe.toString(2)})`);
 		}
@@ -459,6 +485,11 @@ if (!engine) console.log(`  $D5DF command -> $D500 = $11 handshake: ${results.po
 if (symbols.boot_rom !== undefined && !engine) {
 	const b = symbols.boot_rom - 0x20000000, toAscii = (c) => String.fromCharCode(c < 0x40 ? c + 0x20 : c < 0x60 ? c - 0x40 : c);
 	console.log(`  menu credits line: "${[...mcu.sram.subarray(b + BANNER_GAP[0], b + BANNER_GAP[1] + 18)].map(toAscii).join('')}"`);
+}
+if (opts.includes('scan') && mapPath) {
+	const d5 = symbolAt('cart_d5xx') - 0x20000000, ok = symbolAt('scan_ok') - 0x20000000;
+	console.log(`  scan map: "${String.fromCharCode(...mcu.sram.subarray(d5 + 0x60, d5 + 0x60 + 40))}"`);
+	console.log(`  good echoes per delay: ${Array.from({ length: 32 }, (_, i) => mcu.sramView.getUint32(ok + 4 * i, true)).join(' ')}`);
 }
 for (const f of failures) console.log('    ' + f);
 console.log(`  => ${ok ? 'PASS' : 'FAIL'}`);

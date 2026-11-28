@@ -146,11 +146,18 @@ function void menu_command() {
 	} else if (c == $10) {			// the XL/XE path: not modelled
 		d5.write_byte(1, 1);
 		d5.copy(2, errtxt, 0, 16);
+	} else if (c == $30) {			// bus timing scan: nothing to scan here, done at once
+		d5.write_byte(1, 0);
+		d5.write_byte($D0, $A5);
 	} else if (c == $FF) {
 		if (mounted)
 			atr_mode();
 	} else
 		d5.write_byte(1, 0);
+	// the menu's command sequence number ($D5DE), echoed in $D5DD as the
+	// firmware does (a re-sent command isn't run twice there; not modelled)
+	d5.write_byte($DD, d5.read_byte($DE));
+	d5.write_byte($DE, 0);
 	d5.write_byte(0, $11);
 }
 
