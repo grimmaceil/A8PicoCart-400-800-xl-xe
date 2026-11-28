@@ -11,3 +11,7 @@
 
 # python (tests/altirra, tests/critical_path.py)
 __pycache__/
+
+# Atari OS ROMs for the Altirra tests: your own copies, never committed
+/tests/altirra/roms/*
+!/tests/altirra/roms/README.md

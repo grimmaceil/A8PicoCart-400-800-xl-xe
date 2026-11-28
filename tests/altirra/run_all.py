@@ -132,7 +132,8 @@ def check_game(r):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--rom', required=True)
-    ap.add_argument('--osdir', required=True)
+    ap.add_argument('--osdir', default=os.path.join(HERE, 'roms'),
+                    help='folder with your own OS ROMs, found by CRC (default: tests/altirra/roms, see its README)')
     ap.add_argument('--games')
     ap.add_argument('--only')
     ap.add_argument('--out', default=None)
