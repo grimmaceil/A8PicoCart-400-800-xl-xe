@@ -37,12 +37,20 @@
 #define BUS_PERIOD_MAX_CYCLES	170
 
 // RAS mode samples the bus this many cycles before half a bus cycle after the
-// pin S fall: ~40ns before PHI2 really rises (the address bus has been valid
-// for ~100ns by then; 400/800 DRAM row strobes need it early in PHI1), less
-// ~20ns the firmware is already late in seeing the fall (one gate plus a
-// poll). Early sampling leaves the 800's 74LS243 data buffers and the 6502's
-// setup time the same margin the XL/XE code gets.
-#define BUS_SAMPLE_LEAD_CYCLES	15
+// pin S fall. The firmware sees the fall ~30ns late (the RASTIME gate, the
+// input synchronizer and a poll) and the delay loop overshoots by up to ~30ns,
+// so this lands ~50ns before PHI2 rises, ~200ns into PHI1: the address bus
+// has settled by then (6502A worst case ~140ns plus buffers and decoders;
+// 400/800 DRAM row strobes need it ~110ns in) and the cart's data reaches the
+// bus as early in PHI2 as the XL/XE code's does, which matters for the 800's
+// 74LS243 data buffers. Checked in tests/sim with rp2040js: the address may
+// settle up to ~240ns into PHI1, and data is on the bus 180ns before PHI2
+// falls, the same as the XL/XE code.
+#define BUS_SAMPLE_LEAD_CYCLES	25
+
+// ...but never sooner than this after pin S rises again: the emulation loops
+// need pin S high at the sample to find the end of the bus cycle
+#define BUS_SAMPLE_AFTER_RISE_CYCLES	8
 
 typedef struct {
 	bool ras_mode;			// true: pin S is RASTIME (stock 400/800)
@@ -60,6 +68,8 @@ static inline bus_timing_t bus_timing_classify(uint32_t low_cycles, uint32_t per
 	t.ras_mode = true;
 	// PHI2 rises half a cycle after it falls
 	t.sample_delay = period_cycles / 2 - BUS_SAMPLE_LEAD_CYCLES;
+	if (t.sample_delay < low_cycles + BUS_SAMPLE_AFTER_RISE_CYCLES)
+		t.sample_delay = low_cycles + BUS_SAMPLE_AFTER_RISE_CYCLES;
 	return t;
 }
 

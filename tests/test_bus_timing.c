@@ -27,17 +27,17 @@ static void test_400_800_rastime_is_ras_ntsc(void)
 	// stock 400/800: pin S low ~100ns (25 cycles) after PHI2 falls, period 140
 	bus_timing_t t = bus_timing_classify(25, 140);
 	CHECK(t.ras_mode);
-	// sample ~40ns before the real PHI2 rising edge (half a cycle after pin S
-	// falls), allowing ~20ns for the gate and poll lag in seeing the fall:
-	// 280ns - 40ns - 20ns = 220ns = 55 cycles
-	CHECK(t.sample_delay == 55);
+	// half a cycle (70) less a 25 cycle lead: the firmware sees the fall
+	// ~30ns late and its delay loop overshoots, so this samples ~50ns before
+	// PHI2 rises, giving the same PHI2-to-data timing as the XL/XE code
+	CHECK(t.sample_delay == 45);
 }
 
 static void test_400_800_rastime_is_ras_pal(void)
 {
 	bus_timing_t t = bus_timing_classify(25, 141);
 	CHECK(t.ras_mode);
-	CHECK(t.sample_delay == 55);
+	CHECK(t.sample_delay == 45);
 }
 
 static void test_delay_line_tolerance(void)
@@ -45,8 +45,8 @@ static void test_delay_line_tolerance(void)
 	// LC delay line between ~60ns and ~140ns: still RAS, same sample point
 	bus_timing_t lo = bus_timing_classify(15, 140);
 	bus_timing_t hi = bus_timing_classify(35, 140);
-	CHECK(lo.ras_mode && lo.sample_delay == 55);
-	CHECK(hi.ras_mode && hi.sample_delay == 55);
+	CHECK(lo.ras_mode && lo.sample_delay == 45);
+	CHECK(hi.ras_mode && hi.sample_delay == 45);
 }
 
 static void test_sample_point_inside_pin_s_high_window(void)
@@ -55,9 +55,20 @@ static void test_sample_point_inside_pin_s_high_window(void)
 	for (uint32_t low = 10; low <= 45; low++) {
 		bus_timing_t t = bus_timing_classify(low, 140);
 		if (!t.ras_mode) continue;
-		CHECK(t.sample_delay > low);
+		// at least 8 cycles after pin S rises again: the loops need pin S
+		// high at the sample to find the end of the cycle
+		CHECK(t.sample_delay >= low + 8);
 		CHECK(t.sample_delay < 140);
 	}
+}
+
+static void test_long_rastime_low_moves_sample_after_rise(void)
+{
+	// a slow delay line (RASTIME low 160ns = 40 cycles) still samples after
+	// pin S has risen again
+	bus_timing_t t = bus_timing_classify(40, 140);
+	CHECK(t.ras_mode);
+	CHECK(t.sample_delay == 48);
 }
 
 static void test_phi2_mod_machine_is_not_ras(void)
@@ -90,6 +101,7 @@ int main(void)
 	test_400_800_rastime_is_ras_pal();
 	test_delay_line_tolerance();
 	test_sample_point_inside_pin_s_high_window();
+	test_long_rastime_low_moves_sample_after_rise();
 	test_phi2_mod_machine_is_not_ras();
 	test_no_clock_falls_back_to_xl();
 	test_implausible_period_falls_back_to_xl();
