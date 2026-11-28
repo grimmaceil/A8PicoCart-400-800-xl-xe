@@ -893,3 +893,76 @@ void __ram_deferred_func(ENGINE(feed_XEX_loader))() {
         SET_DATA_MODE_IN;
 	}
 }
+
+/*
+ * 400/800 ATR mode, core 1 (see "400/800 ATR mode" in atari_cart.c): the
+ * boot ROM at $A000 while AW_SHOW says so (RD5 high), and the CCTL window
+ * atr_win with its registers, without ever stopping, while core 0 reads and
+ * writes the ATR. Work for a cycle that's not on the bus's critical path
+ * (the data port's next byte) is done after PHI2 falls.
+ * On a 400/800 S5 is decoded whether or not RD5 is high, so with the ROM
+ * hidden S5 cycles belong to the RAM at $A000-$BFFF and are left alone.
+ */
+void __ram_deferred_func(ENGINE(emulate_atr400))() {
+	RD4_LOW;
+	RD5_HIGH;
+	bool show = true;
+	uint32_t idx = 0;
+	uint32_t pins, last;
+	uint16_t addr;
+	uint8_t data;
+	BUS_CYCLE_VARS
+	while (1)
+	{
+		WAIT_PHI2_HIGH(pins);
+
+		if (!(pins & CCTL_GPIO_MASK))
+		{	// CCTL low
+			if (pins & RW_GPIO_MASK)
+			{	// atari is reading
+				SET_DATA_MODE_OUT;
+				addr = pins & 0xFF;
+				gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(atr_win[addr])) << 13);
+				WAIT_PHI2_LOW();
+				SET_DATA_MODE_IN;
+				if (addr == AW_DATA)
+					idx++;
+			}
+			else
+			{	// atari is writing
+				addr = pins & 0xFF;
+				CAPTURE_WRITE(pins, last);
+				data = (last & DATA_GPIO_MASK) >> 13;
+				if (addr >= AW_REGS) {
+					if (addr == AW_DATA)
+						atr_buf[idx++ & (ATR_BUF_SIZE - 1)] = data;
+					else if (addr == AW_GO) {
+						atr_win[AW_GO] = 0;	// busy
+						idx = 0;
+						__dmb();
+						atr_go_seq++;
+						__sev();			// wake core 0
+					}
+					else if (addr == AW_SHOW) {
+						show = data & 1;
+						if (show) RD5_HIGH; else RD5_LOW;
+					}
+					else if (addr == AW_REWIND)
+						idx = 0;
+					else if (addr < AW_SIG)
+						atr_win[addr] = data;
+				}
+			}
+			// the data port's byte for the next read
+			atr_win[AW_DATA] = atr_buf[idx & (ATR_BUF_SIZE - 1)];
+		}
+		else if (!(pins & S5_GPIO_MASK) && show)
+		{	// boot ROM read
+			SET_DATA_MODE_OUT;
+			addr = pins & ADDR_GPIO_MASK;
+			gpio_put_masked(DATA_GPIO_MASK, ((uint32_t)(boot_rom[addr])) << 13);
+			WAIT_PHI2_LOW();
+			SET_DATA_MODE_IN;
+		}
+	}
+}
