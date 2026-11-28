@@ -1,6 +1,11 @@
 # A8PicoCart (UnoCart on a Raspberry Pi Pico clone)
 
-> **This fork (A8PicoCart-400-800) adds support for the Atari 400 and 800.**
+> **This fork (A8PicoCart-400-800) is adding support for the Atari 400 and
+> 800. Work in progress:** on a real 800 the menu, 8K carts and some ATR
+> boot disks work, but cold starts only sometimes get past the menu title.
+> Status, hardware findings, test log, next steps and credits:
+> **[docs/400-800-PORT.md](docs/400-800-PORT.md)**.
+>
 > Same PCB and Pico clone as the original; only the firmware changes. Flash
 > `firmware/a8_pico_cart.uf2` from this repository. On an XL/XE the bus
 > timing is the original's: the XL/XE emulation loops compile to the same
@@ -42,15 +47,23 @@
 >
 > **Limits.** On a 400/800, ATR only through the OS's SIO (above). A 400 or
 > 800 with the "PHI2 on pin S" modification (or an Incognito/RAMROM board
-> that provides PHI2) is detected as an XL and works as before. If a machine
-> ever comes up without the menu, press RESET once.
+> that provides PHI2) is detected as an XL and works as before. If the menu
+> stops at its title with no directory, a quick power off/on currently
+> helps (being worked on). Carts over 128K are unsupported, as upstream.
 >
-> **Testing.** Verified by building, by comparing the XL/XE code
-> instruction by instruction with the original, and by running the firmware
-> in an RP2040 emulator against simulated XL/XE and 400/800 buses
-> ([tests/README.md](tests/README.md)); the 400/800 ATR mode also in Altirra
-> with the real 400/800 OS ROMs and a model of the cart. Not yet run on a
-> real 400 or 800: reports welcome.
+> **Testing.** By building; by comparing the XL/XE code instruction by
+> instruction with the original; by running the firmware in an RP2040
+> emulator against simulated XL/XE and 400/800 buses
+> ([tests/README.md](tests/README.md)); the ATR mode also in Altirra with the
+> real 400/800 OS ROMs; and on a real 800 and 800XL (test log in
+> [docs/400-800-PORT.md](docs/400-800-PORT.md)).
+>
+> **Credits.** A8PicoCart by Robin Edwards (electrotrains); XEX loader and
+> OS modifications by Jonathan Halliday; Altirra LLE OS by Avery Lee (see
+> Credits below). 400/800 work in this fork by grimmaceil, developed with
+> Claude (Anthropic). Upstream has no licence file. Citation:
+> [CITATION.cff](CITATION.cff); sources:
+> [docs/400-800-PORT.md#references](docs/400-800-PORT.md#references).
 >
 > **Building.** `./build.sh` (Linux/WSL) with Pico SDK 1.5.1, CMake and the
 > Arm GNU toolchain; tests: `tests/run_tests.sh` and `tests/sim/run_all.sh`
@@ -125,7 +138,7 @@ changing the filament at the correct z-position when printing a8pico_logo.stl. Y
 
 * 7 Oct 2023 - Add new PCB & case design files to make it impossible to insert USB when plugged into Atari. Add support for Microcart (CAR type 52) cartridges. Updated manual.
 * 29 Oct 2023 - Adds 3 new cartridge types (thanks to ascrnet)
-* 27 Nov 2026 - (A8PicoCart-400-800 fork) Atari 400/800 support: RASTIME bus timing, faster power-on, stronger RD4/RD5, ATR refused on 400/800
+* 27 Nov 2026 - (A8PicoCart-400-800 fork) Atari 400/800 work in progress: RASTIME bus timing, faster power-on, stronger RD4/RD5, late-CCTL sampling, ATR prototype for the 400/800, on-screen and USB diagnostics, emulator-based tests. See docs/400-800-PORT.md.
 
 ## Credits
 

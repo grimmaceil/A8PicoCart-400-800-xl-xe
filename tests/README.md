@@ -37,11 +37,32 @@ writes, and answers the menu's `$D5DF` command handshake.
 - controls that must fail: upstream firmware, and the XL/XE loops, on a
   400/800 bus
 
+- the menu's real first commands (READ_CUR_DIR, GET_DIR_ENTRY) against a
+  real flash file system (`fs=sim/flashfs.img dirtest=N:NAME`; the image is
+  built by `run_tests.sh` with `mkflashfs.c`, from the repo's own FatFs)
+- the 800's slower CCTL decode (`cctl=ns`) and an Atari clock that starts
+  late or settles (`clockstart=ms`, `wobble=ms`)
+
 Needs Node 18+. The first run installs rp2040js and downloads the RP2040 B1
 bootrom data from the rp2040js repository (`sim/bootrom.ts`, not committed).
 Put an upstream build at `build/baseline/a8_pico_cart.uf2` to include the
-upstream control. `node sim/bus_sim.mjs` takes `tads=`, `td=`, `period=` and
-`setup=` to probe margins.
+upstream control. `node sim/bus_sim.mjs <uf2> <xl|ras> <expect-pass|expect-fail>
+<map>` also takes `tads=` (address settle, ns), `td=` (RASTIME low, ns),
+`period=`, `setup=` (when data must be on the bus), `cctl=`, `clockstart=`,
+`wobble=`, `fs=`, `dirtest=`, `engine=NAME[:arg]` and `fn=` to probe margins
+and reproduce problems.
+
+What the simulation can't do: rp2040js isn't cycle-exact and models no
+analogue effects or flash timing; it can't emulate flash writes (so no
+USB-mode tests); and it only knows the bus timing you give it. A bus where
+CCTL settled with the address passed here while a real 800 hung, until
+`cctl=` existed.
+
+## Flash file system images: `mkflashfs.c`
+
+`mkflashfs out.img file...` builds the cart's flash file system (flash_fs's
+sector map at 1MB plus a FAT volume made by the repo's FatFs) on a PC, for
+`bus_sim.mjs fs=`. `run_tests.sh` builds it and makes `sim/flashfs.img`.
 
 The emulator is instruction-accurate, not cycle-exact, and doesn't model the
 analogue side (bus capacitance, buffer delays beyond the fixed setup

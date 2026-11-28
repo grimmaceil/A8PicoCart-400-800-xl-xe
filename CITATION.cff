@@ -1,0 +1,56 @@
+cff-version: 1.2.0
+message: >-
+  A8PicoCart-400-800 is a fork of Robin Edwards' A8PicoCart that adds Atari
+  400/800 support. If you refer to it, please cite this fork and the original
+  A8PicoCart below.
+title: "A8PicoCart-400-800: A8PicoCart with Atari 400/800 support"
+type: software
+authors:
+  - alias: grimmaceil
+  - given-names: Robin
+    family-names: Edwards
+    alias: electrotrains
+repository-code: "https://github.com/grimmaceil/A8PicoCart-400-800"
+version: "0.9-dev"
+date-released: "2026-11-27"
+keywords:
+  - Atari 8-bit
+  - Atari 400
+  - Atari 800
+  - cartridge
+  - RP2040
+notes: >-
+  Developed with Claude (Anthropic). Upstream A8PicoCart has no licence file;
+  its rights remain with its author. Third-party components and sources are
+  listed in docs/400-800-PORT.md.
+references:
+  - type: software
+    title: "A8PicoCart (UnoCart on a Raspberry Pi Pico clone)"
+    authors:
+      - given-names: Robin
+        family-names: Edwards
+    repository-code: "https://github.com/robinhedwards/A8PicoCart"
+  - type: manual
+    title: "Atari 400/800 Home Computer Field Service Manual, FD100001 rev 02"
+    authors:
+      - name: "Atari, Inc."
+    year: 1983
+    url: "https://archive.org/details/atari400800fieldservicemanualmay1983"
+  - type: manual
+    title: "Altirra Hardware Reference Manual"
+    authors:
+      - given-names: Avery
+        family-names: Lee
+    url: "https://www.virtualdub.org/downloads/Altirra%20Hardware%20Reference%20Manual.pdf"
+  - type: webpage
+    title: "Atari 800 fix"
+    authors:
+      - given-names: Peter
+        family-names: Dell
+    url: "https://www.wudsn.com/index.php/productions-atari800/hardware/thecart/atari-800-fix"
+  - type: software
+    title: rp2040js
+    authors:
+      - given-names: Uri
+        family-names: Shaked
+    repository-code: "https://github.com/wokwi/rp2040js"
