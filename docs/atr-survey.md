@@ -48,8 +48,10 @@ the firmware sizes disks from the file, so that's harmless).
 ## How the hardware was tested
 
 Firmware `f81d94d` or later. For each disk, on the 800 and on the 800XL.
-On the 800XL hold OPTION while the menu restarts into the ATR, **except for
-#02 and #24, which need Atari BASIC** (#02 Alice in Wonderland's `AUTORUN.SYS`
+On the 800XL with `f81d94d` hold OPTION while the menu restarts into the
+ATR; from `4ae6988` don't (the cart turns BASIC off itself), **except for
+#02 and #24, which need Atari BASIC**: with `4ae6988` hold OPTION for those
+to keep BASIC on (with `f81d94d`, don't hold it) (#02 Alice in Wonderland's `AUTORUN.SYS`
 runs `MAIN.`, a BASIC program; #03 is its second disk, swapped in when the
 game asks; #24 is `WACE.BAS`). On the 800, BASIC is a cartridge and this
 cart has the slot, so #02, #03 and #24 can't run there: skip them, or note
@@ -128,11 +130,13 @@ the cartridge:
 "READY" (#07, #23, #26), "ERROR- 12 AT LINE 0" (#25, #29), "K" on a blue
 screen (#28) and "Please remove cartridge" (#01: with BASIC on, RAMTOP is
 $A0 and games take that for a cartridge) are what a boot disk does when
-BASIC occupies $A000-$BFFF. Holding OPTION is what turns BASIC off (the
-Altirra harness has to do the same for its XL test). Question for the user:
-was OPTION held while the menu restarted into each ATR? Either way, the
-cart could do it itself (next steps). #21 "BOOT ERROR" repeating looks
-different: as if no drive answered, that is, the trap wasn't installed.
+BASIC occupies $A000-$BFFF. Holding OPTION is what turns BASIC off.
+**Confirmed** (the user, 2026-11-28): OPTION hadn't been held, and #26
+Amazing Maze plays on the 800XL only with OPTION held, as does one other
+disk. From `4ae6988` the cart turns BASIC off itself for ATRs on an XL/XE
+(hold OPTION to keep it); the 800XL column is to be redone with that. #21
+"BOOT ERROR" repeating looks different: as if no drive answered, that is,
+the trap wasn't installed; to check in the retest.
 
 ## In Altirra: how to read it
 
