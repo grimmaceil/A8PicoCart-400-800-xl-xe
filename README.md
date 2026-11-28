@@ -1,14 +1,22 @@
 # A8PicoCart (UnoCart on a Raspberry Pi Pico clone)
 
-> **This fork (A8PicoCart-400-800) is adding support for the Atari 400 and
+> **This fork (A8PicoCart-400-800-xl-xe) is adding support for the Atari 400 and
 > 800. Work in progress:** on a real 800 the menu and 8K carts start every
 > time, and 19 of the 29 ATR disks tested play, multi-part loads included;
 > the 800XL needs work on ATRs. Status, hardware findings, test log, next
 > steps and credits:
 > **[docs/400-800-PORT.md](docs/400-800-PORT.md)**.
 >
-> Same PCB and Pico clone as the original; only the firmware changes. Flash
-> `firmware/a8_pico_cart.uf2` from this repository. On an XL/XE the bus
+> Same PCB and Pico clone as the original; only the firmware changes.
+> **To flash:** cart out of the Atari, hold the Pico's BOOTSEL button while
+> plugging it into a PC by USB, and copy
+> [`firmware/a8_pico_cart.uf2`](firmware/a8_pico_cart.uf2) to the
+> `RPI-RP2` drive that appears. It comes back as `A8-PICOCART`: copy your
+> `.CAR`/`.ROM`/`.XEX`/`.ATR` files there and eject it before unplugging.
+> Full steps, the build's md5 and usage notes (OPTION on an XL/XE, getting
+> back to the menu): [firmware/README.md](firmware/README.md).
+>
+> On an XL/XE the bus
 > timing is the original's: the XL/XE emulation loops compile to the same
 > instructions as upstream's, except Microcalc, which no longer calls a
 > divide routine in flash in the middle of a bus cycle.
