@@ -47,10 +47,13 @@ the firmware sizes disks from the file, so that's harmless).
 
 ## Hardware results (to fill in)
 
-Firmware `f81d94d` or later. For each disk, on the 800 and on the 800XL
-(hold OPTION while the menu restarts into the ATR, except for #24, which
-needs BASIC; on an 800 #24 needs the BASIC cartridge, so it can't run with
-this cart in the slot):
+Firmware `f81d94d` or later. For each disk, on the 800 and on the 800XL.
+On the 800XL hold OPTION while the menu restarts into the ATR, **except for
+#02 and #24, which need Atari BASIC** (#02 Alice in Wonderland's `AUTORUN.SYS`
+runs `MAIN.`, a BASIC program; #03 is its second disk, swapped in when the
+game asks; #24 is `WACE.BAS`). On the 800, BASIC is a cartridge and this
+cart has the slot, so #02, #03 and #24 can't run there: skip them, or note
+what happens.
 
 - **Where it stops:** before the title, at the title, after START, at a later
   load (new level, second part), or "plays fine for N minutes".
@@ -110,10 +113,10 @@ Altirra that it had passed. Results of the stricter pass:
 |---|---|---|
 | **Its loader skips the OS** (its own SIO code, fast or turbo loaders, many copy protections) | No disk command reaches the trap ("past the trap" stays 0, but the program waits for a drive) | Nothing from the cartridge port, on any Atari. Use an SIO device (SIO2PC, FujiNet, SDrive) |
 | **It replaces VIMIRQ** with its own IRQ handler that doesn't chain to the trap (#01 Ali Baba, VIMIRQ = $6F80) | Later D1: commands go "past the trap" to the real SIO bus | Hook VSEROR as well: the OS's dispatcher still runs it. Needs a few more bytes in the trap's 256-byte window (11 free); see below |
-| **It writes to $D500-$D5FF** to switch off any cartridge (common in cracks and loaders) | Loads, then crashes: a write to $D5FA shows the cart's ROM over the RAM at $A000; $D5F0-$D5F3 hold the saved IRQ and DOSINI vectors; $D5F4-$D5F7 and $D5F9 can start a bogus disk command, even a sector write | Firmware: lock the trap's registers once the boot has started, accept AW_GO only with a D1: device byte and a known command, refuse writes unless the command frame was written just before. To confirm first: an Altirra write breakpoint on $D5F0-$D5FB from code outside $D5xx |
+| **It writes to $D500-$D5FF** to switch off any cartridge (common in cracks and loaders) | Loads, then crashes: a write to $D5FA shows the cart's ROM over the RAM at $A000; $D5F0-$D5F3 hold the saved IRQ and DOSINI vectors; $D5F4-$D5F7 and $D5F9 can start a bogus disk command, even a sector write | Firmware: lock the trap's registers once the boot has started, accept AW_GO only with a D1: device byte and a known command. Less likely than first thought: a static scan of the 29 images found no direct store to $D5F0-$D5FF (indirect or packed code wouldn't show). To settle it: an Altirra write breakpoint on $D5F0-$D5FB |
 | **It relies on what SIO leaves behind** (POKEY's AUDCTL, AUDF3/4 and SKCTL in serial mode; BUFRLO, CHKSUM) | Wrong sound, or crashes if it uses those values | Make the trap's exit leave them as SIO's does |
 | **Timing or copy protection** (sector timing, bad or duplicate sectors) | Fails at the check | Not possible with ATR images |
-| **It needs BASIC** (#24) | Error or READY | On an XL/XE don't hold OPTION. On a 400/800 BASIC is a cartridge, and this cart has the slot |
+| **It needs BASIC** (#02 with #03, #24) | Error, READY, or a crash (#02 jumps into zero page without BASIC) | On an XL/XE don't hold OPTION. On a 400/800 BASIC is a cartridge, and this cart has the slot |
 | **It needs 64K / an XL** (e.g. Prince of Persia) | Crashes on a 400/800 | Run it on the XL/XE |
 
 ### Room in the trap's window

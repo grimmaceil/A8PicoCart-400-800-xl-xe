@@ -35,9 +35,18 @@ import run_altirra
 from run_all import find_os
 
 
+def window_title(pid):
+    r = subprocess.run(['powershell', '-NoProfile', '-Command', '(Get-Process -Id %d).MainWindowTitle' % pid],
+                       capture_output=True, text=True)
+    return r.stdout.strip()
+
+
 def plain_run(atr, osrom, secs, shot):
     """Boot atr on an 800 with an ordinary drive (no cartridge) for secs
-    seconds of wall clock, then screenshot it."""
+    seconds of wall clock, then screenshot it. Returns the machine Altirra
+    really ran (its title bar): for disks that need BASIC (#02 Alice in
+    Wonderland 1, #24 Air Raid 2000) Altirra overrides the command line and
+    runs an XL with built-in BASIC (320K), so that control isn't an 800."""
     d = tempfile.mkdtemp(prefix='a8pc-plain-')
     try:
         oscopy, disk = os.path.join(d, 'os.rom'), os.path.join(d, 'disk.atr')
@@ -58,9 +67,11 @@ def plain_run(atr, osrom, secs, shot):
         si.wShowWindow = 7	# SW_SHOWMINNOACTIVE
         p = subprocess.Popen(line, startupinfo=si)
         time.sleep(secs)
+        title = window_title(p.pid)
         run_altirra.powershell('altirra_shot.ps1', '-ProcessId', str(p.pid), '-Out', shot)
         p.kill()
         p.wait()
+        return title.split(': ', 1)[-1]
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -95,9 +106,10 @@ def main():
         r = run_altirra.run(a.rom, osrom, 'osb', atr, frames=frames, timeout=a.secs * 4, keep=d,
                             shot=os.path.join(out, tag + '_trap.png'), extra_cmds=extra)
         pcs = re.findall(r'\(\$0100([0-9A-F]{4})\)', r['log'] or '')	# Altirra prints ($0100EAFB)
-        plain_run(atr, osrom, a.secs, os.path.join(out, tag + '_plain.png'))
-        print('%-30s trap: %-6s %4d D1: cmds, %2d past the trap, end PCs %s' % (
-            name[:30], r['state'], len(r['commands']), r['missed'], ' '.join(sorted(set(pcs[-8:])))), flush=True)
+        machine = plain_run(atr, osrom, a.secs, os.path.join(out, tag + '_plain.png'))
+        bad = '' if machine.startswith('800 OS-B NTSC / 48K') else '   CONTROL INVALID: plain run was ' + machine
+        print('%-30s trap: %-6s %4d D1: cmds, %2d past the trap, end PCs %s%s' % (
+            name[:30], r['state'], len(r['commands']), r['missed'], ' '.join(sorted(set(pcs[-8:]))), bad), flush=True)
     print(run_altirra.powershell('shotdiff.ps1', '-Dir', out).strip())
     print('runs and screenshots in ' + out)
 
