@@ -82,7 +82,7 @@
  RD5 high the OS instead waits until its cartridge check, ~329ms after a cold
  start, before it needs the menu ROM; the bus floats until the cart serves it,
  which the OS tolerates (Altirra with the real OS ROMs: docs/atr-400-800.md,
- "First hardware results"). So main() raises RD5 before anything else, and
+ "The OS's deadlines for a cartridge"). So main() raises RD5 before anything else, and
  atari_cart_main() leaves RD4/RD5 alone. On an XL/XE it only makes TRIG3 agree
  a few ms sooner with what the cart will be.
 

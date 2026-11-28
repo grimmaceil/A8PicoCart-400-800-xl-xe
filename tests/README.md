@@ -118,6 +118,17 @@ again after a warm start:
   cold start otherwise turns it on).
 
 `--games` adds your own boot disks (25 seconds each, a screenshot each).
+That only shows whether each disk command succeeded; games that crash later
+pass. For a real comparison use the survey:
+
+    python tests/altirra/survey.py --atrs DIR [--secs 45] [--first N --last N] [--out DIR]
+
+It boots each disk through the trap and from a plain drive (no cartridge),
+on an 800 with OS rev. B, for the same time, screenshots both, and lists
+the disk commands served, those that went past the trap, and where the 6502
+was at the end. `altirra/shotdiff.ps1` then scores how far each trap
+screenshot is from the plain one. Results: [../docs/atr-survey.md](../docs/atr-survey.md).
+
 Altirra runs minimised, in portable mode with its own settings file, and is
 stopped if an error box appears. `build/rom/A8PicoCart.rom` and `.lab` come
 from MADS (`mads A8PicoCart.asm -o:... -t:...`); `$ALTIRRA` and `$MADS`

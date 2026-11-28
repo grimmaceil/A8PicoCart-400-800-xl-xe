@@ -1,0 +1,127 @@
+# ATR survey: which disk images run through the cartridge
+
+Started 2026-11-28. The ATR mode (on every machine since `f81d94d`) serves
+disk reads that go through the OS's own SIO routine, by trapping it
+([atr-400-800.md](atr-400-800.md)). Loaders that skip the OS can't be served
+from the cartridge port on any Atari. This survey sorts the user's ATRs by
+what actually happens, so failures can be fixed or explained.
+
+## The disks
+
+On the cartridge in the folder `TEST`, numbered. The originals, under
+their full names, are in `GAMES`. "Sectors" is from the file size: seven
+images' headers claim twice the data the file holds (an old tool's bug;
+the firmware sizes disks from the file, so that's harmless).
+
+| # | File in `TEST` | Original name | Sectors (128 bytes) | md5 |
+|---|---|---|---|---|
+| 01 | 01 Ali Baba.atr | Ali Baba and the Forty Thieves.atr | 716 | dee4b72e |
+| 02 | 02 Alice in Wonderland 1.atr | Alice in Wonderland - Disk 1.atr | 720 | 573fceeb |
+| 03 | 03 Alice in Wonderland 2.atr | Alice in Wonderland - Disk 2.atr | 720 | 992253c8 |
+| 04 | 04 Arcanoid II v1.atr | Arcanoid II (v1).atr | 77 | 98eabdaf |
+| 05 | 05 Arcanoid II v2.atr | Arcanoid II (v2).atr | 106 | 1331afff |
+| 06 | 06 Archon v1.atr | Archon (v1).atr | 220 (header: 440) | 595b3b65 |
+| 07 | 07 Archon v2.atr | Archon (v2).atr | 189 (header: 378) | 1f34b905 |
+| 08 | 08 Archon II Adept v1.atr | Archon II Adept (v1).atr | 286 (header: 572) | 65e26470 |
+| 09 | 09 Archon II Adept v2.atr | Archon II Adept (v2).atr | 512 | 31e722d9 |
+| 10 | 10 Arkanoid v1.atr | Arkanoid (v1).atr | 720 | 9ef5bd2f |
+| 11 | 11 Arkanoid v2.atr | Arkanoid (v2).atr | 720 | 1c38d3fc |
+| 12 | 12 Arkanoid v3.atr | Arkanoid (v3).atr | 720 | 6fb88b8d |
+| 13 | 13 Arkanoid v4.atr | Arkanoid (v4).atr | 512 | 90d7cf6c |
+| 14 | 14 Arkanoid v5.atr | Arkanoid (v5).atr | 283 (header: 566) | e46e5e90 |
+| 15 | 15 Last V8.atr | Last V8, The (1986)(Mastertronic).atr | 720 | 824e1acc |
+| 16 | 16 Lemmings.atr | Lemmings.atr | 720 | 3756e286 |
+| 17 | 17 Mad Marbles.atr | Mad Marbles.atr | 1040 (enhanced density) | dc82d6cc |
+| 18 | 18 Mario Bros v1.atr | Mario Bros. (v1).atr | 512 | 7956b584 |
+| 19 | 19 Mario Bros v2.atr | Mario Bros. (v2).atr | 167 (header: 334) | 6134edc8 |
+| 20 | 20 Mario Bros v3.atr | Mario Bros. (v3).atr | 720 | 678aa60e |
+| 21 | 21 Mr Robot.atr | Mr. Robot and His Robot Factory.atr | 720 | 143080d6 |
+| 22 | 22 Zaxxons Station.atr | Zaxxon's Station.atr | 720 | b7b8833c |
+| 23 | 23 Zaxxon.atr | Zaxxon.atr | 720 | 05340b91 |
+| 24 | 24 Air Raid 2000 BASIC.atr | Air Raid 2000 (19xx)(-)[BASIC].atr | 512 | 031ad08a |
+| 25 | 25 Airwolf.atr | Airwolf (1985)(Elite)[cr Kilroy].atr | 137 (header: 274) | e3eb26dd |
+| 26 | 26 Amazing Maze.atr | Amazing Maze (19xx)(Scott Martin)(PD)[k-file].atr | 56 (header: 112) | d3d4e36a |
+| 27 | 27 Elite.atr | Elite - Firebird Edition [V1.01].atr | 1040 (enhanced density) | 47b3bf81 |
+| 28 | 28 Maniac Miner.atr | Maniac Miner (1983)(Gentry)[k-file].atr | 298 (header: 596) | c79bdfad |
+| 29 | 29 Zombies.atr | Zombies (1983)(Bram)[k-file].atr | 279 (header: 558) | a81666ef |
+
+## Hardware results (to fill in)
+
+Firmware `f81d94d` or later. For each disk, on the 800 and on the 800XL
+(hold OPTION while the menu restarts into the ATR, except for #24, which
+needs BASIC; on an 800 #24 needs the BASIC cartridge, so it can't run with
+this cart in the slot):
+
+- **Where it stops:** before the title, at the title, after START, at a later
+  load (new level, second part), or "plays fine for N minutes".
+- **What it looks like:** a frozen picture, garbage, a black screen, a reboot,
+  or back to the menu.
+- **Whether RESET brings it back.**
+
+| # | 800 | 800XL |
+|---|---|---|
+| 01 | | |
+| 02 | | |
+| 03 | | |
+| 04 | | |
+| 05 | | |
+| 06 | | |
+| 07 | | |
+| 08 | | |
+| 09 | | |
+| 10 | | |
+| 11 | | |
+| 12 | | |
+| 13 | | |
+| 14 | | |
+| 15 | | |
+| 16 | | |
+| 17 | | |
+| 18 | | |
+| 19 | | |
+| 20 | | |
+| 21 | | |
+| 22 | | |
+| 23 | | |
+| 24 | | |
+| 25 | | |
+| 26 | | |
+| 27 | | |
+| 28 | | |
+| 29 | | |
+
+## In Altirra
+
+`tests/altirra/survey.py` boots each disk through the cartridge model's trap
+and from a plain drive (no cartridge), for the same 45 seconds on an
+emulated 800 (OS rev. B NTSC, 48K), and compares the screenshots. Altirra
+checks the 6502 and OS side only (not the cartridge's real bus timing), and
+nobody presses START, so later loads aren't reached.
+
+A first pass (25 s, through the trap only) counted only whether each disk
+command succeeded. That was too weak: the user saw disks crash later in
+Altirra that it had passed. Results of the stricter pass:
+
+(results go here)
+
+## Why a disk can fail, and what can be done
+
+| Cause | How it shows | What can be done |
+|---|---|---|
+| **Its loader skips the OS** (its own SIO code, fast or turbo loaders, many copy protections) | No disk command reaches the trap ("past the trap" stays 0, but the program waits for a drive) | Nothing from the cartridge port, on any Atari. Use an SIO device (SIO2PC, FujiNet, SDrive) |
+| **It replaces VIMIRQ** with its own IRQ handler that doesn't chain to the trap (#01 Ali Baba, VIMIRQ = $6F80) | Later D1: commands go "past the trap" to the real SIO bus | Hook VSEROR as well: the OS's dispatcher still runs it. Needs a few more bytes in the trap's 256-byte window (11 free); see below |
+| **It writes to $D500-$D5FF** to switch off any cartridge (common in cracks and loaders) | Loads, then crashes: a write to $D5FA shows the cart's ROM over the RAM at $A000; $D5F0-$D5F3 hold the saved IRQ and DOSINI vectors; $D5F4-$D5F7 and $D5F9 can start a bogus disk command, even a sector write | Firmware: lock the trap's registers once the boot has started, accept AW_GO only with a D1: device byte and a known command, refuse writes unless the command frame was written just before. To confirm first: an Altirra write breakpoint on $D5F0-$D5FB from code outside $D5xx |
+| **It relies on what SIO leaves behind** (POKEY's AUDCTL, AUDF3/4 and SKCTL in serial mode; BUFRLO, CHKSUM) | Wrong sound, or crashes if it uses those values | Make the trap's exit leave them as SIO's does |
+| **Timing or copy protection** (sector timing, bad or duplicate sectors) | Fails at the check | Not possible with ATR images |
+| **It needs BASIC** (#24) | Error or READY | On an XL/XE don't hold OPTION. On a 400/800 BASIC is a cartridge, and this cart has the slot |
+| **It needs 64K / an XL** (e.g. Prince of Persia) | Crashes on a 400/800 | Run it on the XL/XE |
+
+### Room in the trap's window
+
+The window code (`AtrWin` in `A8PicoCart.asm`, at $D500) is 229 bytes plus
+the registers at $D5F0-$D5FF. A VSEROR hook needs ~12 bytes of code and 2
+bytes for the saved vector. To make room: share the command-frame test
+between the two entry points (as a subroutine), and look for other savings
+in `AtrIrq`'s exit and `xfer`. Note that separate read and write copy loops,
+though faster (15-18 cycles per byte instead of 33), would cost bytes, not
+save them.

@@ -1,9 +1,9 @@
 # A8PicoCart (UnoCart on a Raspberry Pi Pico clone)
 
 > **This fork (A8PicoCart-400-800) is adding support for the Atari 400 and
-> 800. Work in progress:** on a real 800 the menu, 8K carts and some ATR
-> boot disks work, but cold starts only sometimes get past the menu title.
-> Status, hardware findings, test log, next steps and credits:
+> 800. Work in progress:** on a real 800 the menu and 8K carts start every
+> time; ATR boot disks load, but multi-part games often crash later (being
+> surveyed). Status, hardware findings, test log, next steps and credits:
 > **[docs/400-800-PORT.md](docs/400-800-PORT.md)**.
 >
 > Same PCB and Pico clone as the original; only the firmware changes. Flash
@@ -65,8 +65,8 @@
 > [docs/400-800-PORT.md](docs/400-800-PORT.md)).
 >
 > **Credits.** A8PicoCart by Robin Edwards (electrotrains); XEX loader and
-> OS modifications by Jonathan Halliday; Altirra LLE OS by Avery Lee (see
-> Credits below). 400/800 work in this fork by grimmaceil, developed with
+> OS modifications by Jonathan Halliday; Altirra LLE OS by Avery Lee, used
+> by upstream's XL/XE ATR mode (no longer in this fork; see Credits below). 400/800 work in this fork by grimmaceil, developed with
 > Claude (Anthropic). Upstream has no licence file. Citation:
 > [CITATION.cff](CITATION.cff); sources:
 > [docs/400-800-PORT.md#references](docs/400-800-PORT.md#references).
